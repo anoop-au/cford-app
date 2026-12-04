@@ -1,0 +1,35 @@
+package com.example.litertsm8850.ipc
+
+object AiServiceContract {
+    const val MSG_REGISTER_CLIENT = 1
+    const val MSG_UNREGISTER_CLIENT = 2
+    const val MSG_LOAD_MODEL = 3
+    const val MSG_RESET_KV = 4
+    const val MSG_STOP_AND_PURGE = 5
+    const val MSG_PROMPT = 6
+    const val MSG_RUN_STRESS_TEST = 7
+    const val MSG_CANCEL = 8
+
+    const val MSG_STATUS = 100
+    const val MSG_ERROR = 101
+    const val MSG_STREAM = 102
+    const val MSG_TELEMETRY = 103
+    const val MSG_MODEL_READY = 104
+    const val MSG_MODEL_UNLOADED = 105
+
+    const val KEY_MODEL_PATH = "model_path"
+    const val KEY_BACKEND = "backend"
+    const val KEY_PROMPT = "prompt"
+    const val KEY_STRESS_TURNS = "stress_turns"
+    const val KEY_STATUS = "status"
+    const val KEY_ERROR = "error"
+    const val KEY_STREAM_TEXT = "stream_text"
+    const val KEY_STREAM_FINAL = "stream_final"
+    const val KEY_TELEMETRY_JSON = "telemetry_json"
+    const val KEY_COLD_LOAD_MS = "cold_load_ms"
+    const val KEY_TTFT_MS = "ttft_ms"
+    const val KEY_DECODE_TOKS_PER_SEC = "decode_tps"
+    const val KEY_BACKEND_RESOLVED = "backend_resolved"
+    const val KEY_KV_TOKENS = "kv_tokens"
+ const val KEY_PROGRESS = "progress"
+}
