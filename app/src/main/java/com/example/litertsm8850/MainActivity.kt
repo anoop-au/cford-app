@@ -21,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -134,27 +135,36 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            MaterialTheme {
-                val scroll = rememberScrollState()
-                Column(
-                    modifier = Modifier.fillMaxSize().padding(16.dp).verticalScroll(scroll),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text("LiteRT-LM SM8850 stress bench", fontSize = 20.sp)
+        val darkScheme = darkColorScheme(
+        background = Color(0xFF121016),
+        surface = Color(0xFF121016)
+        )
+        MaterialTheme(colorScheme = darkScheme) {
+        Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background,
+        contentColor = MaterialTheme.colorScheme.onBackground
+        ) {
+        val scroll = rememberScrollState()
+        Column(
+        modifier = Modifier.fillMaxSize().padding(16.dp).verticalScroll(scroll),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+        Text("LiteRT-LM SM8850 stress bench", fontSize = 20.sp, color = MaterialTheme.colorScheme.onSurface)
                     Text(status.value, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
-                    Text("backend: ${backend.value}   ${kvText.value}", fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                    Text("backend: ${backend.value} ${kvText.value}", fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        Text(coldLoad.value, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
-                        Text(ttft.value, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
-                        Text(tps.value, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                    Text(coldLoad.value, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(ttft.value, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(tps.value, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
 
                     if (installed.value.isEmpty()) {
-                        Text("No models installed. Download a preset or import a .litertlm file.", fontSize = 12.sp)
+                    Text("No models installed. Download a preset or import a .litertlm file.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     installed.value.forEach { name ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            Text(name, modifier = Modifier.weight(1f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Text(name, modifier = Modifier.weight(1f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, color = MaterialTheme.colorScheme.onSurface)
                             Button(onClick = {
                                 send(AiServiceContract.MSG_LOAD_MODEL, Bundle().apply {
                                     putString(AiServiceContract.KEY_MODEL_PATH, repo.resolveModelPath(name).absolutePath)
@@ -166,16 +176,16 @@ class MainActivity : ComponentActivity() {
                     }
 
                     HorizontalDivider()
-                    Text("Download presets", fontSize = 13.sp)
+                    Text("Download presets", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface)
                     MODEL_PRESETS.forEach { preset -> PresetRow(preset) }
                     if (downloadPct.value >= 0f) {
-                        LinearProgressIndicator(progress = { downloadPct.value }, modifier = Modifier.fillMaxWidth())
-                        Text("Downloading ${downloading.value} - ${(downloadPct.value * 100).toInt()}%", fontSize = 11.sp)
+                    LinearProgressIndicator(progress = { downloadPct.value }, modifier = Modifier.fillMaxWidth())
+                    Text("Downloading ${downloading.value} - ${(downloadPct.value * 100).toInt()}%", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     OutlinedButton(onClick = { pickModel.launch(arrayOf("*/*")) }) { Text("Import .litertlm from device") }
 
                     HorizontalDivider()
-                    Text("Run", fontSize = 13.sp)
+                    Text("Run", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface)
                     var prompt by remember { mutableStateOf("Hello! Reply in one short sentence.") }
                     OutlinedTextField(
                         value = prompt,
@@ -210,12 +220,13 @@ class MainActivity : ComponentActivity() {
                     }
 
                     if (streamText.value.isNotEmpty()) {
-                        HorizontalDivider()
-                        Text(streamText.value, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                    HorizontalDivider()
+                    Text(streamText.value, fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                }
-            }
-        }
+                    }
+                    }
+                    }
+                    }
         bindEngine()
     }
 
@@ -234,7 +245,7 @@ class MainActivity : ComponentActivity() {
     private fun PresetRow(preset: ModelPreset) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(preset.name, fontSize = 12.sp)
+                Text(preset.name, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface)
                 Text(preset.description, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             OutlinedButton(enabled = downloading.value == null, onClick = {
