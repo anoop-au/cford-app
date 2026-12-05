@@ -16,16 +16,25 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -35,13 +44,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -55,6 +65,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private enum class UiBackend(val wire: String, val label: String) {
+    AUTO("AUTO", "AUTO"),
+    GPU("GPU", "GPU"),
+    CPU("CPU", "CPU"),
+    NPU("NPU", "NPU")
+}
 
 class MainActivity : ComponentActivity() {
 
@@ -75,6 +92,8 @@ class MainActivity : ComponentActivity() {
     private val busy = mutableStateOf(false)
     /** Absolute path auto-filled after download/import; also editable. */
     private val modelPath = mutableStateOf("")
+    /** User-selected backend; default AUTO (GPU for non-sm8850, NPU only for *sm8850*). */
+    private val selectedBackend = mutableStateOf(UiBackend.AUTO)
 
     private var outbound: Messenger? = null
     private var bound = false
@@ -169,13 +188,7 @@ class MainActivity : ComponentActivity() {
                     modelPath.value = file.absolutePath
                     status.value = "Imported ${file.name}"
                     refreshInstalled()
-                    send(
-                        IpcKeys.MSG_LOAD_MODEL,
-                        Bundle().apply {
-                            putString(IpcKeys.KEY_MODEL_PATH, file.absolutePath)
-                            putString(IpcKeys.KEY_BACKEND, "AUTO")
-                        }
-                    )
+                    loadModel(file.absolutePath)
                 }.onFailure {
                     status.value = "Import failed: ${it.message}"
                     busy.value = false
@@ -190,7 +203,10 @@ class MainActivity : ComponentActivity() {
         setContent {
             val darkScheme = darkColorScheme(
                 background = Color(0xFF121016),
-                surface = Color(0xFF121016)
+                surface = Color(0xFF1A1820),
+                onSurface = Color(0xFFE8E4F0),
+                onSurfaceVariant = Color(0xFFB0A8C0),
+                primary = Color(0xFFB39DFF)
             )
             MaterialTheme(colorScheme = darkScheme) {
                 Surface(
@@ -199,16 +215,21 @@ class MainActivity : ComponentActivity() {
                     contentColor = MaterialTheme.colorScheme.onBackground
                 ) {
                     val scroll = rememberScrollState()
+                    // verticalScroll + system bar padding keeps Stop & Purge reachable.
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(16.dp)
-                            .verticalScroll(scroll),
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                            .verticalScroll(scroll)
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                            .padding(bottom = 24.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
                             "LiteRT-LM SM8850 stress bench",
                             fontSize = 20.sp,
+                            fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(status.value, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
@@ -225,6 +246,13 @@ class MainActivity : ComponentActivity() {
                         }
                         Text(rssText.value, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
+                        HorizontalDivider()
+                        Text(
+                            "Engine control",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
                         OutlinedTextField(
                             value = modelPath.value,
                             onValueChange = { modelPath.value = it },
@@ -232,19 +260,44 @@ class MainActivity : ComponentActivity() {
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
+                        Text(
+                            "Backend",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            UiBackend.entries.forEach { opt ->
+                                val selected = selectedBackend.value == opt
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { selectedBackend.value = opt },
+                                    label = { Text(opt.label, fontSize = 12.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f),
+                                        selectedLabelColor = MaterialTheme.colorScheme.onSurface,
+                                        containerColor = Color(0xFF2A2634),
+                                        labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                )
+                            }
+                        }
+                        Text(
+                            when (selectedBackend.value) {
+                                UiBackend.AUTO -> "AUTO: *sm8850* → NPU, else GPU→CPU (never NPU on generic packs)"
+                                UiBackend.GPU -> "Force GPU, fall back to CPU"
+                                UiBackend.CPU -> "Force CPU (4 threads)"
+                                UiBackend.NPU -> "Force NPU first (SM8850 packs only recommended)"
+                            },
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
                                 enabled = bound && modelPath.value.isNotBlank(),
-                                onClick = {
-                                    busy.value = true
-                                    send(
-                                        IpcKeys.MSG_LOAD_MODEL,
-                                        Bundle().apply {
-                                            putString(IpcKeys.KEY_MODEL_PATH, modelPath.value.trim())
-                                            putString(IpcKeys.KEY_BACKEND, "AUTO")
-                                        }
-                                    )
-                                }
+                                onClick = { loadModel(modelPath.value.trim()) }
                             ) { Text("Load path") }
                         }
 
@@ -271,14 +324,7 @@ class MainActivity : ComponentActivity() {
                                 Button(onClick = {
                                     val path = repo.resolveModelPath(name).absolutePath
                                     modelPath.value = path
-                                    send(
-                                        IpcKeys.MSG_LOAD_MODEL,
-                                        Bundle().apply {
-                                            putString(IpcKeys.KEY_MODEL_PATH, path)
-                                            putString(IpcKeys.KEY_BACKEND, "AUTO")
-                                        }
-                                    )
-                                    busy.value = true
+                                    loadModel(path)
                                 }) { Text("Load", fontSize = 11.sp) }
                             }
                         }
@@ -326,6 +372,7 @@ class MainActivity : ComponentActivity() {
                             Button(
                                 enabled = bound,
                                 onClick = {
+                                    streamText.value = ""
                                     busy.value = true
                                     send(
                                         IpcKeys.MSG_RUN_STRESS_TEST,
@@ -333,7 +380,6 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
                             ) { Text("Stress x10") }
-                            // Explicitly MSG_RESET_KV — not MSG_LOAD_MODEL
                             OutlinedButton(
                                 enabled = bound,
                                 onClick = { send(IpcKeys.MSG_RESET_KV, Bundle.EMPTY) }
@@ -344,7 +390,6 @@ class MainActivity : ComponentActivity() {
                                 send(IpcKeys.MSG_CANCEL, Bundle.EMPTY)
                                 busy.value = false
                             }) { Text("Cancel") }
-                            // Explicitly MSG_STOP_AND_PURGE — not MSG_LOAD_MODEL
                             Button(
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = MaterialTheme.colorScheme.error
@@ -358,15 +403,10 @@ class MainActivity : ComponentActivity() {
                             ) { Text("Stop & purge RAM") }
                         }
 
-                        if (streamText.value.isNotEmpty()) {
-                            HorizontalDivider()
-                            Text(
-                                streamText.value,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                        // Response Output directly under the action buttons
+                        ResponseOutputCard(streamText.value)
+
+                        Spacer(Modifier.padding(bottom = 8.dp))
                     }
                 }
             }
@@ -394,6 +434,38 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun ResponseOutputCard(text: String) {
+        val shape = RoundedCornerShape(10.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 120.dp)
+                .border(1.dp, Color(0xFF3A3548), shape)
+                .background(Color(0xFF16141C), shape)
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                "Response output",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text.ifBlank { "—" },
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+                color = if (text.isBlank()) {
+                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+
+    @Composable
     private fun PresetRow(preset: ModelPreset) {
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -412,7 +484,6 @@ class MainActivity : ComponentActivity() {
                         runCatching {
                             repo.download(preset) { p -> downloadPct.value = p }
                         }.onSuccess { file ->
-                            // Auto-populate path so user never types /data/user/0/...
                             modelPath.value = file.absolutePath
                             status.value = "Downloaded ${preset.fileName}"
                             refreshInstalled()
@@ -425,6 +496,19 @@ class MainActivity : ComponentActivity() {
                 }
             ) { Text("Get", fontSize = 11.sp) }
         }
+    }
+
+    private fun loadModel(path: String) {
+        if (path.isBlank()) return
+        busy.value = true
+        streamText.value = ""
+        send(
+            IpcKeys.MSG_LOAD_MODEL,
+            Bundle().apply {
+                putString(IpcKeys.KEY_MODEL_PATH, path)
+                putString(IpcKeys.KEY_BACKEND, selectedBackend.value.wire)
+            }
+        )
     }
 
     private fun refreshInstalled() {

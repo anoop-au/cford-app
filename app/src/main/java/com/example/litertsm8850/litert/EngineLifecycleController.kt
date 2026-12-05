@@ -249,16 +249,17 @@ class EngineLifecycleController(private val context: Context) {
         val npu = Backend.NPU(nativeLibraryDir = nativeLibraryDir)
         val gpu = Backend.GPU()
         val cpu = Backend.CPU(numOfThreads = 4)
+        // AUTO must NEVER try NPU on non-SM8850 packs — NPU init hangs/locks on
+        // generic GPU models like Qwen3.5-0.8B.
+        val isSm8850 = File(modelPath).name.contains("sm8850", ignoreCase = true)
         return when (option) {
             BackendOption.NPU -> listOf(npu, gpu, cpu)
             BackendOption.GPU -> listOf(gpu, cpu)
             BackendOption.CPU -> listOf(cpu)
-            BackendOption.AUTO -> {
-                if (modelPath.contains("sm8850", ignoreCase = true)) {
-                    listOf(npu, gpu, cpu)
-                } else {
-                    listOf(gpu, cpu, npu)
-                }
+            BackendOption.AUTO -> if (isSm8850) {
+                listOf(npu, gpu, cpu)
+            } else {
+                listOf(gpu, cpu)
             }
         }
     }
