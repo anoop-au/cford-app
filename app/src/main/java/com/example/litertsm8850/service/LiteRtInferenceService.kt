@@ -6,63 +6,87 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.os.*
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import android.os.RemoteException
 import androidx.core.app.NotificationCompat
 import com.example.litertsm8850.R
 import com.example.litertsm8850.ipc.AiServiceContract
+import com.example.litertsm8850.ipc.IpcKeys
 import com.example.litertsm8850.litert.EngineLifecycleController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import timber.log.Timber
 
 class LiteRtInferenceService : Service() {
     private val serviceJob = SupervisorJob()
-    private val serviceScope = CoroutineScope(serviceJob + Dispatchers.Main)
+    private val serviceScope = CoroutineScope(serviceJob + Dispatchers.Main.immediate)
     private val clients = mutableSetOf<Messenger>()
+    /** Last replyTo seen on any inbound IPC message — used when clients set is empty. */
+    @Volatile private var lastClient: Messenger? = null
+    private var telemetryJob: Job? = null
+
     private val engineController by lazy {
         EngineLifecycleController(applicationContext)
     }
 
     private val handler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
+            // Always capture replyTo so reportTelemetry / stress / load can answer the UI.
+            msg.replyTo?.let { reply ->
+                lastClient = reply
+                clients += reply
+            }
             when (msg.what) {
-                AiServiceContract.MSG_REGISTER_CLIENT -> {
-                    clients += msg.replyTo
+                IpcKeys.MSG_REGISTER_CLIENT -> {
+                    msg.replyTo?.let { clients += it }
+                    engineController.reportTelemetry()
                 }
-                AiServiceContract.MSG_UNREGISTER_CLIENT -> {
-                    clients -= msg.replyTo
+                IpcKeys.MSG_UNREGISTER_CLIENT -> {
+                    msg.replyTo?.let { clients -= it }
+                    if (lastClient == msg.replyTo) lastClient = clients.firstOrNull()
                 }
-                AiServiceContract.MSG_LOAD_MODEL -> {
-                    val path = msg.data.getString(AiServiceContract.KEY_MODEL_PATH) ?: return
-                    val backend = msg.data.getString(AiServiceContract.KEY_BACKEND)
+                IpcKeys.MSG_MODEL_STATE, IpcKeys.MSG_REQUEST_TELEMETRY -> {
+                    engineController.reportTelemetry()
+                }
+                IpcKeys.MSG_LOAD_MODEL -> {
+                    val path = msg.data.getString(IpcKeys.KEY_MODEL_PATH) ?: return
+                    val backend = msg.data.getString(IpcKeys.KEY_BACKEND)
                     serviceScope.launch {
                         engineController.loadModel(path, backend, ::broadcastStatus)
                     }
                 }
-                AiServiceContract.MSG_RESET_KV -> {
+                IpcKeys.MSG_RESET_KV -> {
                     serviceScope.launch {
                         engineController.resetKvCache(::broadcastStatus)
                     }
                 }
-                AiServiceContract.MSG_PROMPT -> {
-                    val prompt = msg.data.getString(AiServiceContract.KEY_PROMPT) ?: return
+                IpcKeys.MSG_PROMPT -> {
+                    val prompt = msg.data.getString(IpcKeys.KEY_PROMPT) ?: return
                     serviceScope.launch {
                         engineController.streamPrompt(prompt, ::broadcastStatus)
                     }
                 }
-                AiServiceContract.MSG_RUN_STRESS_TEST -> {
-                    val turns = msg.data.getInt(AiServiceContract.KEY_STRESS_TURNS, 10)
+                IpcKeys.MSG_RUN_STRESS_TEST -> {
+                    val turns = msg.data.getInt(IpcKeys.KEY_STRESS_TURNS, 10)
                     serviceScope.launch {
                         engineController.runStressTest(turns, ::broadcastStatus)
                     }
                 }
-                AiServiceContract.MSG_STOP_AND_PURGE -> {
+                IpcKeys.MSG_STOP_AND_PURGE -> {
                     stopAndPurge()
                 }
-                AiServiceContract.MSG_CANCEL -> {
+                IpcKeys.MSG_CANCEL -> {
                     serviceScope.launch {
                         engineController.cancelStreaming()
                     }
@@ -80,9 +104,16 @@ class LiteRtInferenceService : Service() {
         super.onCreate()
         startForegroundWithNotification()
         engineController.telemetryCallback = ::broadcastTelemetry
+        telemetryJob = serviceScope.launch {
+            while (isActive) {
+                engineController.reportTelemetry()
+                delay(1_000L)
+            }
+        }
     }
 
     override fun onDestroy() {
+        telemetryJob?.cancel()
         serviceScope.cancel()
         engineController.close()
         super.onDestroy()
@@ -103,7 +134,8 @@ class LiteRtInferenceService : Service() {
         val notification: Notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle(getString(R.string.notification_title))
             .setContentText(getString(R.string.notification_text))
-            .setSmallIcon(R.drawable.ic_notification)
+            // System icon — avoids missing R.drawable.ic_launcher_foreground
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setOngoing(true)
             .build()
         startForeground(NOTIFICATION_ID, notification)
@@ -111,31 +143,40 @@ class LiteRtInferenceService : Service() {
 
     private fun broadcastStatus(bundle: Bundle) {
         bundle.classLoader = javaClass.classLoader
-        clients.forEach { client ->
-            try {
-                client.send(Message.obtain(null, AiServiceContract.MSG_STATUS).apply { data = bundle })
-            } catch (e: RemoteException) {
-                Timber.w(e, "Failed to send status")
-            }
-        }
+        deliver(AiServiceContract.MSG_STATUS, bundle)
     }
 
     private fun broadcastTelemetry(bundle: Bundle) {
         bundle.classLoader = javaClass.classLoader
-        clients.forEach { client ->
+        deliver(AiServiceContract.MSG_TELEMETRY, bundle)
+    }
+
+    private fun deliver(what: Int, bundle: Bundle) {
+        val targets = if (clients.isNotEmpty()) clients.toList() else listOfNotNull(lastClient)
+        if (targets.isEmpty()) {
+            Timber.w("No IPC clients for msg %d", what)
+            return
+        }
+        val dead = mutableListOf<Messenger>()
+        targets.forEach { client ->
             try {
-                client.send(Message.obtain(null, AiServiceContract.MSG_TELEMETRY).apply { data = bundle })
+                client.send(Message.obtain(null, what).apply { data = Bundle(bundle) })
             } catch (e: RemoteException) {
-                Timber.w(e, "Failed to send telemetry")
+                Timber.w(e, "Failed to send IPC what=%d", what)
+                dead += client
             }
         }
+        clients.removeAll(dead.toSet())
+        if (lastClient in dead) lastClient = clients.firstOrNull()
     }
 
     private fun stopAndPurge() {
         serviceScope.launch {
             engineController.close()
             broadcastStatus(Bundle().apply {
-                putString(AiServiceContract.KEY_STATUS, "Unloaded")
+                putString(IpcKeys.KEY_STATUS, "Unloaded")
+                putString(IpcKeys.KEY_BACKEND_RESOLVED, "none")
+                putInt(IpcKeys.KEY_KV_TOKENS, 0)
             })
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()

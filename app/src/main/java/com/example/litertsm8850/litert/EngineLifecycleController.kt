@@ -2,28 +2,34 @@ package com.example.litertsm8850.litert
 
 import android.content.Context
 import android.os.Bundle
+import android.os.Debug
 import com.example.litertsm8850.ipc.AiServiceContract
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Conversation
+import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.Message
-import com.google.ai.edge.litertlm.MessageCallback
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import timber.log.Timber
+import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.system.measureTimeMillis
 
 private const val MAX_TOKENS = 2048
+
+enum class BackendOption {
+    AUTO, NPU, GPU, CPU
+}
 
 class EngineLifecycleController(private val context: Context) {
     private val engineThread = Executors.newSingleThreadExecutor { r ->
@@ -39,34 +45,39 @@ class EngineLifecycleController(private val context: Context) {
     private val cancelRequested = AtomicBoolean(false)
     private val kv = KvCacheSessionManager(MAX_TOKENS, 0.75f)
     private var resolvedBackend: Backend? = null
+    private var resolvedBackendLabel: String = "none"
     private var currentModelPath: String? = null
+    private var lastColdLoadMs: Long = -1L
+    private var lastTtftMs: Long = -1L
+    private var lastDecodeChunks: Int = 0
 
     var telemetryCallback: ((Bundle) -> Unit)? = null
 
     suspend fun loadModel(modelPath: String, requestedBackend: String?, statusCallback: (Bundle) -> Unit) =
         mutex.withLock {
             teardownUnlocked()
-            statusCallback(status("Loading ${modelPath.substringAfterLast('/')}..."))
-            val backendOrder = backendOrder(requestedBackend)
+            val file = File(modelPath)
+            statusCallback(status("Loading ${file.name}..."))
+            val option = parseBackendOption(requestedBackend)
+            val backendOrder = backendOrder(option, modelPath)
             var lastError: Throwable? = null
             val coldLoadMs = measureTimeMillis {
                 for (backend in backendOrder) {
                     try {
                         statusCallback(status("Initializing ${backend.name} backend..."))
                         val config = EngineConfig(
-                            modelPath = modelPath,
+                            modelPath = file.absolutePath,
                             backend = backend,
-                            visionBackend = backend,
-                            audioBackend = backend,
                             maxNumTokens = MAX_TOKENS,
                             cacheDir = context.cacheDir.absolutePath
                         )
-                        val candidate = Engine(config)
-                        candidate.initialize()
-                        engine = candidate
+                        val newEngine = Engine(config).apply { initialize() }
+                        engine = newEngine
                         resolvedBackend = backend
-                        conversation = candidate.createConversation()
-                        currentModelPath = modelPath
+                        resolvedBackendLabel = backend.name
+                        conversation = newEngine.createConversation(ConversationConfig())
+                        currentModelPath = file.absolutePath
+                        lastError = null
                         break
                     } catch (t: Throwable) {
                         lastError = t
@@ -74,6 +85,8 @@ class EngineLifecycleController(private val context: Context) {
                         runCatching { engine?.close() }
                         engine = null
                         conversation = null
+                        resolvedBackend = null
+                        resolvedBackendLabel = "none"
                     }
                 }
             }
@@ -83,12 +96,15 @@ class EngineLifecycleController(private val context: Context) {
                 broadcastError(msg)
                 return@withLock
             }
+            lastColdLoadMs = coldLoadMs
             kv.reset()
             statusCallback(Bundle().apply {
                 putString(AiServiceContract.KEY_STATUS, "Model loaded")
-                putString(AiServiceContract.KEY_BACKEND_RESOLVED, resolvedBackend?.name ?: "unknown")
+                putString(AiServiceContract.KEY_BACKEND_RESOLVED, resolvedBackendLabel)
                 putLong(AiServiceContract.KEY_COLD_LOAD_MS, coldLoadMs)
+                putInt(AiServiceContract.KEY_KV_TOKENS, kv.snapshot())
             })
+            reportTelemetry()
         }
 
     suspend fun streamPrompt(prompt: String, statusCallback: (Bundle) -> Unit) = mutex.withLock {
@@ -103,54 +119,55 @@ class EngineLifecycleController(private val context: Context) {
         var chunks = 0
         statusCallback(status("Generating..."))
         try {
-            withContext(dispatcher) {
-                conv.sendMessageAsync(prompt, object : MessageCallback {
-                    override fun onMessage(message: Message) {
-                        if (firstTokenMs < 0) firstTokenMs = (System.nanoTime() - startedAt) / 1_000_000
-                        chunks++
-                        val text = runCatching { message.toString() }.getOrDefault("")
-                        statusCallback(Bundle().apply {
-                            putString(AiServiceContract.KEY_STATUS, "Generating...")
-                            putString(AiServiceContract.KEY_STREAM_TEXT, text)
-                        })
-                        if (cancelRequested.get()) runCatching { conv.cancelProcess() }
-                    }
-
-                    override fun onDone() {
-                        val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
-                        val registerBefore = kv.snapshot()
-                        val rotate = kv.onTokensUsed(estimateTokens(prompt))
-                        statusCallback(Bundle().apply {
-                            putString(AiServiceContract.KEY_STATUS, "Idle")
-                            putString(AiServiceContract.KEY_STREAM_FINAL, "done")
-                            putLong(AiServiceContract.KEY_TTFT_MS, firstTokenMs.coerceAtLeast(0))
-                            putLong(AiServiceContract.KEY_COLD_LOAD_MS, elapsedMs)
-                            putInt(AiServiceContract.KEY_KV_TOKENS, registerBefore)
-                            putInt(AiServiceContract.KEY_DECODE_TOKS_PER_SEC, chunks)
-                        })
-                        if (rotate) {
-                            Timber.i("KV rotation threshold hit; conversation recycled")
-                            statusCallback(status("Context window nearing limit - session recycled"))
-                        }
-                    }
-
-                    override fun onError(error: Throwable) {
-                        broadcastError(error.message ?: error.toString())
-                    }
+            conv.sendMessageAsync(Message.of(prompt)).collect { chunk ->
+                if (!scope.isActive) return@collect
+                if (firstTokenMs < 0) firstTokenMs = (System.nanoTime() - startedAt) / 1_000_000
+                chunks++
+                val text = runCatching { chunk.toString() }.getOrDefault("")
+                statusCallback(Bundle().apply {
+                    putString(AiServiceContract.KEY_STATUS, "Generating...")
+                    putString(AiServiceContract.KEY_STREAM_TEXT, text)
+                    putString(AiServiceContract.KEY_BACKEND_RESOLVED, resolvedBackendLabel)
                 })
+                if (cancelRequested.get()) {
+                    runCatching { conv.cancelProcess() }
+                }
             }
+            val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+            lastTtftMs = firstTokenMs.coerceAtLeast(0)
+            lastDecodeChunks = chunks
+            val registerBefore = kv.snapshot()
+            val rotate = kv.onTokensUsed(estimateTokens(prompt) + chunks)
+            statusCallback(Bundle().apply {
+                putString(AiServiceContract.KEY_STATUS, "Idle")
+                putString(AiServiceContract.KEY_STREAM_FINAL, "done")
+                putLong(AiServiceContract.KEY_TTFT_MS, lastTtftMs)
+                putLong(AiServiceContract.KEY_COLD_LOAD_MS, elapsedMs)
+                putInt(AiServiceContract.KEY_KV_TOKENS, kv.snapshot())
+                putInt(AiServiceContract.KEY_DECODE_TOKS_PER_SEC, chunks)
+                putString(AiServiceContract.KEY_BACKEND_RESOLVED, resolvedBackendLabel)
+            })
+            if (rotate) {
+                Timber.i("KV rotation threshold hit (was %d); conversation recycled", registerBefore)
+                recycleConversationUnlocked()
+                statusCallback(status("Context window nearing limit - session recycled"))
+            }
+            reportTelemetry()
         } catch (t: Throwable) {
             Timber.e(t, "streamPrompt failed")
             broadcastError(t.message ?: t.toString())
+            statusCallback(Bundle().apply {
+                putString(AiServiceContract.KEY_STATUS, "Error")
+                putString(AiServiceContract.KEY_ERROR, t.message ?: t.toString())
+                putString(AiServiceContract.KEY_STREAM_FINAL, "error")
+            })
         }
     }
 
     suspend fun resetKvCache(statusCallback: (Bundle) -> Unit) = mutex.withLock {
-        kv.reset()
-        val e = engine
-        conversation?.close()
-        conversation = e?.createConversation()
+        recycleConversationUnlocked()
         statusCallback(status("Session reset"))
+        reportTelemetry()
     }
 
     suspend fun runStressTest(turns: Int, statusCallback: (Bundle) -> Unit) {
@@ -158,6 +175,7 @@ class EngineLifecycleController(private val context: Context) {
             streamPrompt("Stress turn ${i + 1}: reply with one short sentence.", statusCallback)
         }
         statusCallback(status("Stress test complete: $turns turns"))
+        reportTelemetry()
     }
 
     suspend fun cancelStreaming() {
@@ -165,10 +183,23 @@ class EngineLifecycleController(private val context: Context) {
         runCatching { conversation?.cancelProcess() }
     }
 
+    fun reportTelemetry() {
+        val cb = telemetryCallback ?: return
+        cb(snapshotTelemetry())
+    }
+
     fun snapshotTelemetry(): Bundle = Bundle().apply {
-        putString(AiServiceContract.KEY_BACKEND_RESOLVED, resolvedBackend?.name ?: "none")
+        putString(AiServiceContract.KEY_BACKEND_RESOLVED, resolvedBackendLabel)
         putInt(AiServiceContract.KEY_KV_TOKENS, kv.snapshot())
-        putString(AiServiceContract.KEY_TELEMETRY_JSON, "{\"kv\":${kv.snapshot()},\"max\":${kv.max}}")
+        putLong(AiServiceContract.KEY_COLD_LOAD_MS, lastColdLoadMs)
+        putLong(AiServiceContract.KEY_TTFT_MS, lastTtftMs)
+        putInt(AiServiceContract.KEY_DECODE_TOKS_PER_SEC, lastDecodeChunks)
+        putLong(AiServiceContract.KEY_VM_RSS_MB, readVmRssMb())
+        putLong(AiServiceContract.KEY_NATIVE_HEAP_MB, Debug.getNativeHeapAllocatedSize() / (1024L * 1024L))
+        putString(
+            AiServiceContract.KEY_TELEMETRY_JSON,
+            "{\"kv\":${kv.snapshot()},\"max\":${kv.max},\"backend\":\"$resolvedBackendLabel\"}"
+        )
     }
 
     fun close() {
@@ -179,7 +210,15 @@ class EngineLifecycleController(private val context: Context) {
         }
         engine = null
         conversation = null
+        resolvedBackend = null
+        resolvedBackendLabel = "none"
         engineThread.shutdown()
+    }
+
+    private fun recycleConversationUnlocked() {
+        kv.reset()
+        runCatching { conversation?.close() }
+        conversation = engine?.createConversation(ConversationConfig())
     }
 
     private fun teardownUnlocked() {
@@ -190,24 +229,46 @@ class EngineLifecycleController(private val context: Context) {
         conversation = null
         engine = null
         resolvedBackend = null
+        resolvedBackendLabel = "none"
+        currentModelPath = null
     }
 
-    private fun backendOrder(requested: String?): List<Backend> {
-    val all: List<Backend> = listOf(
-    Backend.NPU(context.applicationInfo.nativeLibraryDir),
-    Backend.GPU(),
-    Backend.CPU()
-    )
-    val wanted = requested?.trim()?.uppercase()?.let { name ->
-    all.firstOrNull { it.name.equals(name, ignoreCase = true) }
+    private fun parseBackendOption(requested: String?): BackendOption {
+        val raw = requested?.trim()?.uppercase().orEmpty()
+        return when (raw) {
+            "NPU" -> BackendOption.NPU
+            "GPU" -> BackendOption.GPU
+            "CPU" -> BackendOption.CPU
+            "AUTO", "" -> BackendOption.AUTO
+            else -> BackendOption.AUTO
+        }
     }
-    return if (wanted != null) listOf(wanted) + all.filter { it !== wanted } else all
+
+    private fun backendOrder(option: BackendOption, modelPath: String): List<Backend> {
+        val nativeLibraryDir = context.applicationInfo.nativeLibraryDir
+        val npu = Backend.NPU(nativeLibraryDir = nativeLibraryDir)
+        val gpu = Backend.GPU()
+        val cpu = Backend.CPU(numOfThreads = 4)
+        return when (option) {
+            BackendOption.NPU -> listOf(npu, gpu, cpu)
+            BackendOption.GPU -> listOf(gpu, cpu)
+            BackendOption.CPU -> listOf(cpu)
+            BackendOption.AUTO -> {
+                if (modelPath.contains("sm8850", ignoreCase = true)) {
+                    listOf(npu, gpu, cpu)
+                } else {
+                    listOf(gpu, cpu, npu)
+                }
+            }
+        }
     }
 
     private fun estimateTokens(text: String): Int = (text.length / 4).coerceAtLeast(1)
 
     private fun status(text: String) = Bundle().apply {
         putString(AiServiceContract.KEY_STATUS, text)
+        putString(AiServiceContract.KEY_BACKEND_RESOLVED, resolvedBackendLabel)
+        putInt(AiServiceContract.KEY_KV_TOKENS, kv.snapshot())
     }
 
     private fun broadcastError(message: String) {
@@ -215,6 +276,16 @@ class EngineLifecycleController(private val context: Context) {
         cb(Bundle().apply {
             putString(AiServiceContract.KEY_STATUS, "Error")
             putString(AiServiceContract.KEY_ERROR, message)
+            putString(AiServiceContract.KEY_BACKEND_RESOLVED, resolvedBackendLabel)
         })
+    }
+
+    private fun readVmRssMb(): Long {
+        return runCatching {
+            val status = File("/proc/self/status").readText()
+            val line = status.lineSequence().firstOrNull { it.startsWith("VmRSS:") } ?: return 0L
+            val kb = line.substringAfter(":").trim().substringBefore(" ").toLongOrNull() ?: return 0L
+            kb / 1024L
+        }.getOrDefault(0L)
     }
 }

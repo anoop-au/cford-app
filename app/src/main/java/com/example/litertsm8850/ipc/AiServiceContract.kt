@@ -1,5 +1,9 @@
 package com.example.litertsm8850.ipc
 
+/**
+ * Messenger IPC contract between MainActivity (default process) and
+ * LiteRtInferenceService (:ai process). Alias [IpcKeys] kept for call-site clarity.
+ */
 object AiServiceContract {
     const val MSG_REGISTER_CLIENT = 1
     const val MSG_UNREGISTER_CLIENT = 2
@@ -9,6 +13,8 @@ object AiServiceContract {
     const val MSG_PROMPT = 6
     const val MSG_RUN_STRESS_TEST = 7
     const val MSG_CANCEL = 8
+    const val MSG_MODEL_STATE = 9
+    const val MSG_REQUEST_TELEMETRY = 10
 
     const val MSG_STATUS = 100
     const val MSG_ERROR = 101
@@ -31,5 +37,10 @@ object AiServiceContract {
     const val KEY_DECODE_TOKS_PER_SEC = "decode_tps"
     const val KEY_BACKEND_RESOLVED = "backend_resolved"
     const val KEY_KV_TOKENS = "kv_tokens"
- const val KEY_PROGRESS = "progress"
+    const val KEY_PROGRESS = "progress"
+    const val KEY_VM_RSS_MB = "vm_rss_mb"
+    const val KEY_NATIVE_HEAP_MB = "native_heap_mb"
 }
+
+/** Convenience alias matching brief naming. */
+typealias IpcKeys = AiServiceContract
