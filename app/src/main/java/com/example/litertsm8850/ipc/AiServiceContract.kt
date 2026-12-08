@@ -18,15 +18,16 @@ object AiServiceContract {
 
     const val MSG_STATUS = 100
     const val MSG_ERROR = 101
-    const val MSG_STREAM = 102
     const val MSG_TELEMETRY = 103
-    const val MSG_MODEL_READY = 104
-    const val MSG_MODEL_UNLOADED = 105
 
     const val KEY_MODEL_PATH = "model_path"
     const val KEY_BACKEND = "backend"
     const val KEY_PROMPT = "prompt"
     const val KEY_STRESS_TURNS = "stress_turns"
+    const val KEY_STRESS_KEEP_KV = "stress_keep_kv"
+    const val KEY_STRESS_FINAL = "stress_final"
+    const val KEY_STRESS_TURN = "stress_turn"
+    const val KEY_STRESS_TOTAL = "stress_total"
     const val KEY_STATUS = "status"
     const val KEY_ERROR = "error"
     const val KEY_STREAM_TEXT = "stream_text"
@@ -34,12 +35,20 @@ object AiServiceContract {
     const val KEY_TELEMETRY_JSON = "telemetry_json"
     const val KEY_COLD_LOAD_MS = "cold_load_ms"
     const val KEY_TTFT_MS = "ttft_ms"
+    const val KEY_ELAPSED_MS = "elapsed_ms"
+    const val KEY_DECODE_MS = "decode_ms"
+    const val KEY_DECODE_CHUNKS = "decode_chunks"
+    /** Float decode tokens/sec measured from first→last token. */
     const val KEY_DECODE_TOKS_PER_SEC = "decode_tps"
     const val KEY_BACKEND_RESOLVED = "backend_resolved"
     const val KEY_KV_TOKENS = "kv_tokens"
-    const val KEY_PROGRESS = "progress"
+    const val KEY_MAX_TOKENS = "max_tokens"
     const val KEY_VM_RSS_MB = "vm_rss_mb"
     const val KEY_NATIVE_HEAP_MB = "native_heap_mb"
+    const val KEY_THERMAL_STATUS = "thermal_status"
+    const val KEY_BATTERY_TEMP_C = "battery_temp_c"
+    const val KEY_PEAK_VM_RSS_MB = "peak_vm_rss_mb"
+    const val KEY_PEAK_NATIVE_HEAP_MB = "peak_native_heap_mb"
 }
 
 /** Convenience alias matching brief naming. */

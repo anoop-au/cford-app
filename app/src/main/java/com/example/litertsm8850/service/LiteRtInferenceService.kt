@@ -13,6 +13,7 @@ import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.os.RemoteException
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.example.litertsm8850.R
 import com.example.litertsm8850.ipc.AiServiceContract
@@ -26,13 +27,14 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import timber.log.Timber
 
 class LiteRtInferenceService : Service() {
     private val serviceJob = SupervisorJob()
+    /** UI-facing work (deliveries); engine work goes through controller.dispatcher. */
     private val serviceScope = CoroutineScope(serviceJob + Dispatchers.Main.immediate)
     private val clients = mutableSetOf<Messenger>()
-    /** Last replyTo seen on any inbound IPC message — used when clients set is empty. */
     @Volatile private var lastClient: Messenger? = null
     private var telemetryJob: Job? = null
 
@@ -42,28 +44,39 @@ class LiteRtInferenceService : Service() {
 
     private val handler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
-            // Always capture replyTo so reportTelemetry / stress / load can answer the UI.
             msg.replyTo?.let { reply ->
                 lastClient = reply
                 clients += reply
+                ensureTelemetryLoop()
             }
             when (msg.what) {
                 IpcKeys.MSG_REGISTER_CLIENT -> {
                     msg.replyTo?.let { clients += it }
-                    engineController.reportTelemetry()
+                    serviceScope.launch(Dispatchers.IO) {
+                        val snap = engineController.snapshotTelemetry()
+                        withContext(Dispatchers.Main) { broadcastTelemetry(snap) }
+                    }
                 }
                 IpcKeys.MSG_UNREGISTER_CLIENT -> {
                     msg.replyTo?.let { clients -= it }
                     if (lastClient == msg.replyTo) lastClient = clients.firstOrNull()
+                    if (clients.isEmpty() && lastClient == null) {
+                        telemetryJob?.cancel()
+                        telemetryJob = null
+                    }
                 }
                 IpcKeys.MSG_MODEL_STATE, IpcKeys.MSG_REQUEST_TELEMETRY -> {
-                    engineController.reportTelemetry()
+                    serviceScope.launch(Dispatchers.IO) {
+                        val snap = engineController.snapshotTelemetry()
+                        withContext(Dispatchers.Main) { broadcastTelemetry(snap) }
+                    }
                 }
                 IpcKeys.MSG_LOAD_MODEL -> {
                     val path = msg.data.getString(IpcKeys.KEY_MODEL_PATH) ?: return
                     val backend = msg.data.getString(IpcKeys.KEY_BACKEND)
+                    val maxTok = msg.data.getInt(IpcKeys.KEY_MAX_TOKENS, EngineLifecycleController.DEFAULT_MAX_TOKENS)
                     serviceScope.launch {
-                        engineController.loadModel(path, backend, ::broadcastStatus)
+                        engineController.loadModel(path, backend, ::broadcastStatus, maxTok)
                     }
                 }
                 IpcKeys.MSG_RESET_KV -> {
@@ -79,8 +92,10 @@ class LiteRtInferenceService : Service() {
                 }
                 IpcKeys.MSG_RUN_STRESS_TEST -> {
                     val turns = msg.data.getInt(IpcKeys.KEY_STRESS_TURNS, 10)
+                    val prompt = msg.data.getString(IpcKeys.KEY_PROMPT)
+                    val keepKv = msg.data.getBoolean(IpcKeys.KEY_STRESS_KEEP_KV, true)
                     serviceScope.launch {
-                        engineController.runStressTest(turns, ::broadcastStatus)
+                        engineController.runStressTest(turns, prompt, keepKv, ::broadcastStatus)
                     }
                 }
                 IpcKeys.MSG_STOP_AND_PURGE -> {
@@ -104,12 +119,7 @@ class LiteRtInferenceService : Service() {
         super.onCreate()
         startForegroundWithNotification()
         engineController.telemetryCallback = ::broadcastTelemetry
-        telemetryJob = serviceScope.launch {
-            while (isActive) {
-                engineController.reportTelemetry()
-                delay(1_000L)
-            }
-        }
+        ensureTelemetryLoop()
     }
 
     override fun onDestroy() {
@@ -117,6 +127,21 @@ class LiteRtInferenceService : Service() {
         serviceScope.cancel()
         engineController.close()
         super.onDestroy()
+    }
+
+    private fun ensureTelemetryLoop() {
+        if (telemetryJob?.isActive == true) return
+        telemetryJob = serviceScope.launch {
+            while (isActive) {
+                if (clients.isEmpty() && lastClient == null) {
+                    delay(1_000L)
+                    continue
+                }
+                val snap = withContext(Dispatchers.IO) { engineController.snapshotTelemetry() }
+                broadcastTelemetry(snap)
+                delay(1_000L)
+            }
+        }
     }
 
     private fun startForegroundWithNotification() {
@@ -134,7 +159,6 @@ class LiteRtInferenceService : Service() {
         val notification: Notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle(getString(R.string.notification_title))
             .setContentText(getString(R.string.notification_text))
-            // System icon — avoids missing R.drawable.ic_launcher_foreground
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setOngoing(true)
             .build()
@@ -172,12 +196,15 @@ class LiteRtInferenceService : Service() {
 
     private fun stopAndPurge() {
         serviceScope.launch {
-            engineController.close()
+            engineController.closeGracefully(timeoutMs = 1_500L)
             broadcastStatus(Bundle().apply {
                 putString(IpcKeys.KEY_STATUS, "Unloaded")
                 putString(IpcKeys.KEY_BACKEND_RESOLVED, "none")
                 putInt(IpcKeys.KEY_KV_TOKENS, 0)
+                putInt(IpcKeys.KEY_MAX_TOKENS, EngineLifecycleController.DEFAULT_MAX_TOKENS)
             })
+            // Yield so Binder can flush the Unloaded status before process death.
+            SystemClock.sleep(80)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             android.os.Process.killProcess(android.os.Process.myPid())

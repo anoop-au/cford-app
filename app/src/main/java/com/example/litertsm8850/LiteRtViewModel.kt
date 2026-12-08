@@ -1,0 +1,831 @@
+package com.example.litertsm8850
+
+import android.app.Application
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import android.os.RemoteException
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.litertsm8850.data.MODEL_PRESETS
+import com.example.litertsm8850.data.ModelPreset
+import com.example.litertsm8850.data.ModelRepository
+import com.example.litertsm8850.ipc.IpcKeys
+import com.example.litertsm8850.service.LiteRtInferenceService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
+
+class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
+    private val repo: ModelRepository = LiteRtApp.from(app).modelRepository
+    private val idGen = AtomicLong(1)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    var tab by mutableStateOf(AppTab.Chat)
+    var notice by mutableStateOf("")
+    var boundState by mutableStateOf(false)
+    var modelLoaded by mutableStateOf(false)
+    var activeModelName by mutableStateOf("No model")
+    var activeModelPath by mutableStateOf("")
+    var selectedBackend by mutableStateOf(UiBackend.AUTO)
+    var resolvedBackend by mutableStateOf("-")
+    var kvTokens by mutableIntStateOf(0)
+    var maxTokens by mutableIntStateOf(2048)
+    var coldLoadMs by mutableLongStateOf(-1L)
+    var ttftMs by mutableLongStateOf(-1L)
+    var tokPerSec by mutableFloatStateOf(0f)
+    var decodeMs by mutableLongStateOf(-1L)
+    var rssMb by mutableLongStateOf(0L)
+    var nativeHeapMb by mutableLongStateOf(0L)
+    var peakRssMb by mutableLongStateOf(0L)
+    var peakNativeMb by mutableLongStateOf(0L)
+    var thermalStatus by mutableIntStateOf(0)
+    var batteryTempC by mutableFloatStateOf(-1f)
+    var sending by mutableStateOf(false)
+    var stressActive by mutableStateOf(false)
+    var stressTurn by mutableIntStateOf(0)
+    var stressTotal by mutableIntStateOf(0)
+    var draft by mutableStateOf("")
+    var benchRepeat by mutableIntStateOf(10)
+    var stressKeepKv by mutableStateOf(true)
+    var longPrefillTokens by mutableIntStateOf(0) // 0=off, 512/1024/1536
+    var settingsMaxTokens by mutableIntStateOf(2048)
+    var showSettings by mutableStateOf(false)
+    var downloadSupportsResume by mutableStateOf(true)
+
+    val messages = mutableStateListOf<ChatMsg>()
+    val history = mutableStateListOf<BenchHistory>()
+    val tpsSamples = mutableStateListOf<Float>()
+    val modelCards = mutableStateListOf<ModelCardState>()
+    val matrixResults = mutableStateListOf<MatrixRow>()
+    val purgeLoopLog = mutableStateListOf<String>()
+
+    private val downloadJobs = mutableMapOf<String, Job>()
+    private var outbound: Messenger? = null
+    private var bound = false
+
+    // Stream coalescing
+    private var streamingAssistantId: Long? = null
+    private var streamBuf = StringBuilder()
+    private var streamFlushJob: Job? = null
+    private var streamStartedAtNs = 0L
+    private var streamChunkCount = 0
+    private var pendingImageUri: Uri? = null
+
+    private val incoming = Messenger(object : Handler(Looper.getMainLooper()) {
+        override fun handleMessage(msg: Message) {
+            val d = msg.data ?: return
+            d.classLoader = getApplication<Application>().classLoader
+            when (msg.what) {
+                IpcKeys.MSG_STATUS -> onStatus(d)
+                IpcKeys.MSG_TELEMETRY -> onTelemetry(d)
+                IpcKeys.MSG_ERROR -> {
+                    notice = "Error: ${d.getString(IpcKeys.KEY_ERROR)}"
+                    sending = false
+                    stressActive = false
+                    streamingAssistantId = null
+                    streamBuf.clear()
+                }
+            }
+        }
+    })
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            outbound = Messenger(service)
+            bound = true
+            boundState = true
+            sendIpc(IpcKeys.MSG_REGISTER_CLIENT, Bundle.EMPTY)
+            notice = "Engine connected"
+            refreshModels()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            outbound = null
+            bound = false
+            boundState = false
+            modelLoaded = false
+            resolvedBackend = "none"
+            kvTokens = 0
+            sending = false
+            stressActive = false
+            notice = "Engine purged"
+            refreshModels()
+        }
+    }
+
+    init {
+        refreshModels()
+        bindEngine()
+    }
+
+    override fun onCleared() {
+        runCatching {
+            outbound?.send(Message.obtain(null, IpcKeys.MSG_UNREGISTER_CLIENT).apply { replyTo = incoming })
+        }
+        if (bound) runCatching {
+            getApplication<Application>().unbindService(connection)
+        }
+        bound = false
+        outbound = null
+        // Downloads survive Activity death via ViewModel; cancel only when process dies.
+        downloadJobs.values.forEach { it.cancel() }
+        super.onCleared()
+    }
+
+    fun cycleBackend() {
+        selectedBackend = when (selectedBackend) {
+            UiBackend.AUTO -> UiBackend.GPU
+            UiBackend.GPU -> UiBackend.CPU
+            UiBackend.CPU -> UiBackend.NPU
+            UiBackend.NPU -> UiBackend.AUTO
+        }
+        notice = "Backend preference: ${selectedBackend.wire}"
+    }
+
+    fun selectTab(t: AppTab) {
+        tab = t
+        notice = ""
+        if (t == AppTab.Models) refreshModels()
+    }
+
+    fun goToModels() {
+        tab = AppTab.Models
+        notice = "Pick a model to load."
+        refreshModels()
+    }
+
+    fun loadModel(path: String = activeModelPath) {
+        if (path.isBlank()) {
+            notice = "Pick or download a model first."
+            return
+        }
+        activeModelPath = path
+        activeModelName = File(path).nameWithoutExtension.ifBlank { File(path).name }
+        notice = "Loading $activeModelName…"
+        sendIpc(
+            IpcKeys.MSG_LOAD_MODEL,
+            Bundle().apply {
+                putString(IpcKeys.KEY_MODEL_PATH, path)
+                putString(IpcKeys.KEY_BACKEND, selectedBackend.wire)
+                putInt(IpcKeys.KEY_MAX_TOKENS, settingsMaxTokens)
+            }
+        )
+    }
+
+    fun resetKv() {
+        sendIpc(IpcKeys.MSG_RESET_KV, Bundle.EMPTY)
+        kvTokens = 0
+        notice = "KV cache cleared — 0 / $maxTokens tokens."
+    }
+
+    fun stopAndPurge() {
+        messages.clear()
+        kvTokens = 0
+        modelLoaded = false
+        sending = false
+        stressActive = false
+        notice = "Chat cleared and model purged from memory."
+        sendIpc(IpcKeys.MSG_STOP_AND_PURGE, Bundle.EMPTY)
+        unbindAndRebindLater()
+    }
+
+    fun cancelGeneration() {
+        sendIpc(IpcKeys.MSG_CANCEL, Bundle.EMPTY)
+        notice = "Cancel requested…"
+    }
+
+    fun sendPrompt() {
+        val text = draft.trim()
+        if (text.isEmpty() || sending) return
+        if (!modelLoaded) {
+            notice = "Load a model first."
+            return
+        }
+        notice = ""
+        draft = ""
+        val prompt = if (longPrefillTokens > 0) {
+            buildString {
+                append(text)
+                append("\n\n")
+                // ~4 chars/token padding for long-prefill probe
+                val pad = "lorem ".repeat((longPrefillTokens * 4) / 6)
+                append(pad.take(longPrefillTokens * 4))
+            }
+        } else text
+        messages.add(ChatMsg(idGen.getAndIncrement(), MsgRole.User, text))
+        sending = true
+        streamingAssistantId = null
+        streamBuf.clear()
+        streamChunkCount = 0
+        streamStartedAtNs = System.nanoTime()
+        val turns = benchRepeat
+        if (turns > 1) {
+            stressActive = true
+            stressTurn = 0
+            stressTotal = turns
+            sendIpc(
+                IpcKeys.MSG_RUN_STRESS_TEST,
+                Bundle().apply {
+                    putInt(IpcKeys.KEY_STRESS_TURNS, turns)
+                    putString(IpcKeys.KEY_PROMPT, prompt)
+                    putBoolean(IpcKeys.KEY_STRESS_KEEP_KV, stressKeepKv)
+                }
+            )
+        } else {
+            stressActive = false
+            sendIpc(IpcKeys.MSG_PROMPT, Bundle().apply { putString(IpcKeys.KEY_PROMPT, prompt) })
+        }
+    }
+
+    fun startDownload(preset: ModelPreset) {
+        if (downloadJobs[preset.fileName]?.isActive == true) {
+            downloadJobs[preset.fileName]?.cancel()
+            downloadJobs.remove(preset.fileName)
+            if (!downloadSupportsResume) {
+                repo.deletePartial(preset.fileName)
+                notice = "${preset.name} download cancelled."
+            } else {
+                notice = "${preset.name} download paused."
+            }
+            refreshModels()
+            return
+        }
+        notice = "${preset.name} download started."
+        val job = viewModelScope.launch {
+            runCatching {
+                val result = repo.download(preset) { p ->
+                    // Always hop to Main before SnapshotStateList mutation
+                    viewModelScope.launch(Dispatchers.Main.immediate) {
+                        updateModelProgress(preset.fileName, p)
+                    }
+                }
+                downloadSupportsResume = result.supportsResume
+                activeModelPath = result.file.absolutePath
+                notice = "Downloaded ${preset.fileName}"
+                refreshModels()
+            }.onFailure {
+                notice = if (it is kotlinx.coroutines.CancellationException) {
+                    if (!downloadSupportsResume) {
+                        repo.deletePartial(preset.fileName)
+                        "${preset.name} download cancelled."
+                    } else {
+                        "${preset.name} download paused."
+                    }
+                } else {
+                    "Download failed: ${it.message}"
+                }
+                refreshModels()
+            }
+            downloadJobs.remove(preset.fileName)
+        }
+        downloadJobs[preset.fileName] = job
+        refreshModels()
+    }
+
+    fun importModel(uri: Uri) {
+        viewModelScope.launch {
+            val name = "imported-${System.currentTimeMillis()}.litertlm"
+            runCatching { withContext(Dispatchers.IO) { repo.importFromUri(uri, name) } }
+                .onSuccess { file ->
+                    activeModelPath = file.absolutePath
+                    activeModelName = file.name
+                    notice = "Imported ${file.name}"
+                    refreshModels()
+                    loadModel(file.absolutePath)
+                }
+                .onFailure { notice = "Import failed: ${it.message}" }
+        }
+    }
+
+    fun deleteModel(fileName: String) {
+        val f = repo.resolveModelPath(fileName)
+        if (repo.delete(f)) {
+            if (activeModelPath == f.absolutePath) {
+                activeModelPath = ""
+                activeModelName = "No model"
+                modelLoaded = false
+            }
+            notice = "Deleted $fileName"
+            refreshModels()
+        }
+    }
+
+    fun loadPreset(preset: ModelPreset) {
+        val path = repo.resolveModelPath(preset.fileName).absolutePath
+        activeModelPath = path
+        activeModelName = preset.name
+        loadModel(path)
+    }
+
+    fun exportBenchCsv(): String {
+        val sb = StringBuilder()
+        sb.appendLine("run,when,speed,ttft,note")
+        history.forEach { h ->
+            sb.appendLine(
+                listOf(h.run, h.whenLabel, h.speed, h.ttft, h.note)
+                    .joinToString(",") { "\"${it.replace("\"", "\"\"")}\"" }
+            )
+        }
+        if (matrixResults.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("backend,cold_ms,ttft_ms,decode_tps,peak_rss_mb,peak_native_mb")
+            matrixResults.forEach { r ->
+                sb.appendLine("${r.backend},${r.coldMs},${r.ttftMs},${r.decodeTps},${r.peakRss},${r.peakNative}")
+            }
+        }
+        return sb.toString()
+    }
+
+    /** One-tap NPU→GPU→CPU matrix on the active model. */
+    fun runBackendMatrix() {
+        if (activeModelPath.isBlank()) {
+            notice = "Load or select a model first."
+            return
+        }
+        if (sending || stressActive) {
+            notice = "Wait for current generation to finish."
+            return
+        }
+        viewModelScope.launch {
+            matrixResults.clear()
+            notice = "Backend matrix starting…"
+            val path = activeModelPath
+            val order = listOf(UiBackend.NPU, UiBackend.GPU, UiBackend.CPU)
+            for (be in order) {
+                if (!isActive) break
+                selectedBackend = be
+                // Purge between runs
+                sendIpc(IpcKeys.MSG_STOP_AND_PURGE, Bundle.EMPTY)
+                delay(2_000)
+                // Rebind happens via unbindAndRebindLater if purge was from UI; for matrix we wait and rebind
+                if (!boundState) {
+                    bindEngine()
+                    delay(1_500)
+                }
+                val loadDone = waitForStatus({ modelLoaded }, timeoutMs = 120_000) {
+                    loadModel(path)
+                }
+                if (!loadDone) {
+                    matrixResults.add(MatrixRow(be.wire, -1, -1, 0f, 0, 0, "load failed"))
+                    continue
+                }
+                coldLoadMs // already set
+                val cold = coldLoadMs
+                sending = true
+                streamStartedAtNs = System.nanoTime()
+                streamingAssistantId = null
+                streamBuf.clear()
+                sendIpc(
+                    IpcKeys.MSG_PROMPT,
+                    Bundle().apply { putString(IpcKeys.KEY_PROMPT, "Matrix probe: reply with one short sentence.") }
+                )
+                waitForStatus({ !sending }, timeoutMs = 120_000) {}
+                matrixResults.add(
+                    MatrixRow(
+                        backend = be.wire,
+                        coldMs = cold,
+                        ttftMs = ttftMs,
+                        decodeTps = tokPerSec,
+                        peakRss = peakRssMb,
+                        peakNative = peakNativeMb,
+                        note = "ok"
+                    )
+                )
+                history.add(
+                    0,
+                    BenchHistory(
+                        run = "Matrix · ${be.wire}",
+                        whenLabel = nowLabel(),
+                        speed = String.format(Locale.US, "%.1f tok/s", tokPerSec),
+                        ttft = if (ttftMs >= 0) "$ttftMs ms" else "—",
+                        note = be.wire
+                    )
+                )
+            }
+            notice = "Backend matrix complete (${matrixResults.size} runs)."
+            tab = AppTab.Bench
+        }
+    }
+
+    /** N-cycle Load → Infer → Purge → Rebind leak probe. */
+    fun runPurgeLoop(cycles: Int = 3) {
+        if (activeModelPath.isBlank()) {
+            notice = "Select a model path first."
+            return
+        }
+        viewModelScope.launch {
+            purgeLoopLog.clear()
+            val path = activeModelPath
+            repeat(cycles) { i ->
+                notice = "Purge loop ${i + 1}/$cycles — load"
+                if (!boundState) {
+                    bindEngine()
+                    delay(1500)
+                }
+                waitForStatus({ modelLoaded }, 90_000) { loadModel(path) }
+                val beforeRss = rssMb
+                val beforeNat = nativeHeapMb
+                sending = true
+                sendIpc(IpcKeys.MSG_PROMPT, Bundle().apply {
+                    putString(IpcKeys.KEY_PROMPT, "Purge-loop probe turn ${i + 1}. One short sentence.")
+                })
+                waitForStatus({ !sending }, 90_000) {}
+                val midRss = rssMb
+                notice = "Purge loop ${i + 1}/$cycles — purge"
+                sendIpc(IpcKeys.MSG_STOP_AND_PURGE, Bundle.EMPTY)
+                delay(2_200)
+                if (!boundState) {
+                    bindEngine()
+                    delay(1_500)
+                }
+                val line = "cycle ${i + 1}: beforeRss=$beforeRss midRss=$midRss peakRss=$peakRssMb peakNat=$peakNativeMb"
+                purgeLoopLog.add(0, line)
+                history.add(
+                    0,
+                    BenchHistory(
+                        run = "Purge loop ${i + 1}",
+                        whenLabel = nowLabel(),
+                        speed = "—",
+                        ttft = "—",
+                        note = line
+                    )
+                )
+            }
+            notice = "Purge loop done — see Bench history."
+            tab = AppTab.Bench
+        }
+    }
+
+    private suspend fun waitForStatus(
+        predicate: () -> Boolean,
+        timeoutMs: Long,
+        kick: () -> Unit
+    ): Boolean {
+        kick()
+        val start = System.currentTimeMillis()
+        while (System.currentTimeMillis() - start < timeoutMs) {
+            if (predicate()) return true
+            delay(200)
+        }
+        return predicate()
+    }
+
+    private fun onStatus(d: Bundle) {
+        d.getString(IpcKeys.KEY_STATUS)?.let {
+            if (it.contains("Model loaded", ignoreCase = true)) {
+                modelLoaded = true
+                refreshModels()
+            }
+            if (it.equals("Unloaded", ignoreCase = true)) modelLoaded = false
+            notice = it
+        }
+        d.getString(IpcKeys.KEY_BACKEND_RESOLVED)?.let { resolvedBackend = it }
+        if (d.containsKey(IpcKeys.KEY_KV_TOKENS)) kvTokens = d.getInt(IpcKeys.KEY_KV_TOKENS)
+        if (d.containsKey(IpcKeys.KEY_MAX_TOKENS)) maxTokens = d.getInt(IpcKeys.KEY_MAX_TOKENS)
+        if (d.containsKey(IpcKeys.KEY_COLD_LOAD_MS) && !d.containsKey(IpcKeys.KEY_TTFT_MS)) {
+            coldLoadMs = d.getLong(IpcKeys.KEY_COLD_LOAD_MS)
+        }
+        if (d.containsKey(IpcKeys.KEY_TTFT_MS)) ttftMs = d.getLong(IpcKeys.KEY_TTFT_MS)
+        if (d.containsKey(IpcKeys.KEY_DECODE_MS)) decodeMs = d.getLong(IpcKeys.KEY_DECODE_MS)
+        if (d.containsKey(IpcKeys.KEY_STRESS_TURN)) stressTurn = d.getInt(IpcKeys.KEY_STRESS_TURN)
+        if (d.containsKey(IpcKeys.KEY_STRESS_TOTAL)) {
+            stressTotal = d.getInt(IpcKeys.KEY_STRESS_TOTAL)
+            if (stressTotal > 0) stressActive = true
+        }
+        d.getString(IpcKeys.KEY_STREAM_TEXT)?.takeIf { it.isNotEmpty() }?.let { enqueueStreamChunk(it) }
+        if (d.containsKey(IpcKeys.KEY_STREAM_FINAL)) finishStream(d)
+        if (d.getBoolean(IpcKeys.KEY_STRESS_FINAL, false)) {
+            stressActive = false
+            sending = false
+        }
+        d.getString(IpcKeys.KEY_ERROR)?.let {
+            notice = "Error: $it"
+            sending = false
+            stressActive = false
+            streamingAssistantId = null
+            streamBuf.clear()
+        }
+    }
+
+    private fun onTelemetry(d: Bundle) {
+        d.getString(IpcKeys.KEY_BACKEND_RESOLVED)?.let { resolvedBackend = it }
+        if (d.containsKey(IpcKeys.KEY_KV_TOKENS)) kvTokens = d.getInt(IpcKeys.KEY_KV_TOKENS)
+        if (d.containsKey(IpcKeys.KEY_MAX_TOKENS)) maxTokens = d.getInt(IpcKeys.KEY_MAX_TOKENS)
+        if (d.containsKey(IpcKeys.KEY_COLD_LOAD_MS) && d.getLong(IpcKeys.KEY_COLD_LOAD_MS) >= 0) {
+            coldLoadMs = d.getLong(IpcKeys.KEY_COLD_LOAD_MS)
+        }
+        if (d.containsKey(IpcKeys.KEY_TTFT_MS) && d.getLong(IpcKeys.KEY_TTFT_MS) >= 0) {
+            ttftMs = d.getLong(IpcKeys.KEY_TTFT_MS)
+        }
+        if (d.containsKey(IpcKeys.KEY_DECODE_TOKS_PER_SEC)) {
+            val tps = d.getFloat(IpcKeys.KEY_DECODE_TOKS_PER_SEC)
+            if (tps > 0f) tokPerSec = tps
+        }
+        if (d.containsKey(IpcKeys.KEY_VM_RSS_MB)) rssMb = d.getLong(IpcKeys.KEY_VM_RSS_MB)
+        if (d.containsKey(IpcKeys.KEY_NATIVE_HEAP_MB)) nativeHeapMb = d.getLong(IpcKeys.KEY_NATIVE_HEAP_MB)
+        if (d.containsKey(IpcKeys.KEY_PEAK_VM_RSS_MB)) peakRssMb = d.getLong(IpcKeys.KEY_PEAK_VM_RSS_MB)
+        if (d.containsKey(IpcKeys.KEY_PEAK_NATIVE_HEAP_MB)) peakNativeMb = d.getLong(IpcKeys.KEY_PEAK_NATIVE_HEAP_MB)
+        if (d.containsKey(IpcKeys.KEY_THERMAL_STATUS)) thermalStatus = d.getInt(IpcKeys.KEY_THERMAL_STATUS)
+        if (d.containsKey(IpcKeys.KEY_BATTERY_TEMP_C)) batteryTempC = d.getFloat(IpcKeys.KEY_BATTERY_TEMP_C)
+    }
+
+    private fun enqueueStreamChunk(chunk: String) {
+        if (streamingAssistantId == null) {
+            val newId = idGen.getAndIncrement()
+            streamingAssistantId = newId
+            streamStartedAtNs = System.nanoTime()
+            streamChunkCount = 0
+            streamBuf.clear()
+            messages.add(ChatMsg(newId, MsgRole.Assistant, ""))
+        }
+        streamChunkCount++
+        streamBuf.append(chunk)
+        if (streamFlushJob?.isActive != true) {
+            streamFlushJob = viewModelScope.launch {
+                delay(24)
+                flushStreamBuf()
+            }
+        }
+    }
+
+    private fun flushStreamBuf() {
+        val id = streamingAssistantId ?: return
+        if (streamBuf.isEmpty()) return
+        val add = streamBuf.toString()
+        streamBuf.clear()
+        val idx = messages.indexOfLast { it.id == id }
+        if (idx >= 0) {
+            val cur = messages[idx]
+            messages[idx] = cur.copy(text = cur.text + add)
+        }
+    }
+
+    private fun finishStream(d: Bundle) {
+        streamFlushJob?.cancel()
+        flushStreamBuf()
+        val isStressFinal = d.getBoolean(IpcKeys.KEY_STRESS_FINAL, !stressActive)
+        val turn = d.getInt(IpcKeys.KEY_STRESS_TURN, -1)
+        val total = d.getInt(IpcKeys.KEY_STRESS_TOTAL, -1)
+        // Keep sending=true across intermediate stress turns
+        if (stressActive && total > 0 && turn in 1 until total && !isStressFinal) {
+            // intermediate turn finished — stay in sending state
+        } else if (isStressFinal || !stressActive) {
+            sending = false
+            stressActive = false
+        }
+
+        val id = streamingAssistantId
+        streamingAssistantId = null
+        val chunks = if (d.containsKey(IpcKeys.KEY_DECODE_CHUNKS)) {
+            d.getInt(IpcKeys.KEY_DECODE_CHUNKS)
+        } else streamChunkCount
+        val ttft = if (d.containsKey(IpcKeys.KEY_TTFT_MS)) d.getLong(IpcKeys.KEY_TTFT_MS) else ttftMs
+        val tps = if (d.containsKey(IpcKeys.KEY_DECODE_TOKS_PER_SEC)) {
+            d.getFloat(IpcKeys.KEY_DECODE_TOKS_PER_SEC)
+        } else {
+            val decode = if (d.containsKey(IpcKeys.KEY_DECODE_MS)) d.getLong(IpcKeys.KEY_DECODE_MS) else 0L
+            if (decode > 0) (chunks - 1).coerceAtLeast(1) * 1000f / decode else 0f
+        }
+        if (tps > 0f) {
+            tokPerSec = tps
+            tpsSamples.add(tps)
+            while (tpsSamples.size > 24) tpsSamples.removeAt(0)
+        }
+        if (d.containsKey(IpcKeys.KEY_DECODE_MS)) decodeMs = d.getLong(IpcKeys.KEY_DECODE_MS)
+        val meta = buildString {
+            append(String.format(Locale.US, "%.1f tok/s", tps))
+            if (ttft >= 0) append(" • TTFT ${ttft}ms")
+            append(" • $chunks chunks")
+            if (turn > 0 && total > 0) append(" • stress $turn/$total")
+        }
+        if (id != null) {
+            val idx = messages.indexOfLast { it.id == id }
+            if (idx >= 0) messages[idx] = messages[idx].copy(meta = meta)
+        }
+        // New assistant bubble for next stress turn
+        if (stressActive && !isStressFinal) {
+            // next turn will create a fresh bubble
+        }
+        history.add(
+            0,
+            BenchHistory(
+                run = if (turn > 0) "$activeModelName · stress $turn/$total" else "$activeModelName · prompt",
+                whenLabel = nowLabel(),
+                speed = String.format(Locale.US, "%.1f tok/s", tps),
+                ttft = if (ttft >= 0) "$ttft ms" else "—",
+                note = "${resolvedBackend} · ${selectedBackend.wire}"
+            )
+        )
+        while (history.size > 40) history.removeAt(history.lastIndex)
+    }
+
+    private fun updateModelProgress(fileName: String, progress: Float) {
+        val idx = modelCards.indexOfFirst { it.fileName == fileName }
+        if (idx < 0) return
+        val m = modelCards[idx]
+        val bytes = (progress * m.approximateBytes).toLong()
+        val total = m.approximateBytes
+        val detail = if (total >= 1_000_000_000L) {
+            String.format(Locale.US, "%.0f%% · %.2f GB of %.2f GB", progress * 100, bytes / 1e9, total / 1e9)
+        } else {
+            String.format(Locale.US, "%.0f%% · %d MB of %d MB", progress * 100, bytes / 1_000_000, total / 1_000_000)
+        }
+        modelCards[idx] = m.copy(
+            mode = ModelMode.Downloading,
+            status = "Downloading",
+            detail = detail,
+            progress = progress.coerceIn(0f, 1f)
+        )
+    }
+
+    fun refreshModels() {
+        val installed = repo.installedModels().associateBy { it.name }
+        if (activeModelPath.isBlank()) {
+            installed.values.firstOrNull()?.let {
+                activeModelPath = it.absolutePath
+                activeModelName = it.nameWithoutExtension
+            }
+        }
+        val cards = mutableListOf<ModelCardState>()
+        val presetNames = MODEL_PRESETS.map { it.fileName }.toSet()
+        MODEL_PRESETS.forEach { preset ->
+            val file = installed[preset.fileName]
+            val downloading = downloadJobs[preset.fileName]?.isActive == true
+            cards += when {
+                downloading -> {
+                    val existing = modelCards.find { it.fileName == preset.fileName }
+                    ModelCardState(
+                        key = preset.fileName,
+                        name = preset.name,
+                        fileName = preset.fileName,
+                        description = preset.description,
+                        approximateBytes = preset.approximateBytes,
+                        preset = preset,
+                        mode = ModelMode.Downloading,
+                        status = "Downloading",
+                        detail = existing?.detail ?: "Starting…",
+                        progress = existing?.progress ?: 0f,
+                        custom = false
+                    )
+                }
+                file != null && activeModelPath == file.absolutePath && modelLoaded ->
+                    ModelCardState(
+                        key = preset.fileName,
+                        name = preset.name,
+                        fileName = preset.fileName,
+                        description = preset.description,
+                        approximateBytes = preset.approximateBytes,
+                        preset = preset,
+                        mode = ModelMode.Loaded,
+                        status = "Loaded",
+                        detail = "Ready on $resolvedBackend",
+                        progress = 1f,
+                        custom = false
+                    )
+                file != null ->
+                    ModelCardState(
+                        key = preset.fileName,
+                        name = preset.name,
+                        fileName = preset.fileName,
+                        description = preset.description,
+                        approximateBytes = preset.approximateBytes,
+                        preset = preset,
+                        mode = ModelMode.Ready,
+                        status = "Ready to load",
+                        detail = "On device · ${file.length() / 1_000_000} MB",
+                        progress = 1f,
+                        custom = false
+                    )
+                else ->
+                    ModelCardState(
+                        key = preset.fileName,
+                        name = preset.name,
+                        fileName = preset.fileName,
+                        description = preset.description,
+                        approximateBytes = preset.approximateBytes,
+                        preset = preset,
+                        mode = ModelMode.Needs,
+                        status = "Needs download",
+                        detail = formatSize(preset.approximateBytes) + " · Not on device",
+                        progress = 0f,
+                        custom = false
+                    )
+            }
+        }
+        // Imported / non-preset .litertlm files
+        installed.values.filter { it.name !in presetNames }.forEach { file ->
+            val loaded = activeModelPath == file.absolutePath && modelLoaded
+            cards += ModelCardState(
+                key = file.name,
+                name = file.nameWithoutExtension,
+                fileName = file.name,
+                description = "Imported model",
+                approximateBytes = file.length(),
+                preset = null,
+                mode = if (loaded) ModelMode.Loaded else ModelMode.Ready,
+                status = if (loaded) "Loaded" else "Ready to load",
+                detail = "Imported · ${file.length() / 1_000_000} MB",
+                progress = 1f,
+                custom = true
+            )
+        }
+        modelCards.clear()
+        modelCards.addAll(cards)
+    }
+
+    fun formatSize(bytes: Long): String =
+        if (bytes >= 1_000_000_000L) String.format(Locale.US, "%.2f GB", bytes / 1e9)
+        else "${bytes / 1_000_000} MB"
+
+    fun absoluteModelPath(fileName: String): String = repo.resolveModelPath(fileName).absolutePath
+
+    private fun sendIpc(what: Int, data: Bundle) {
+        val m = outbound ?: run {
+            notice = "Engine process not bound"
+            return
+        }
+        try {
+            m.send(Message.obtain(null, what).apply {
+                this.data = data
+                replyTo = incoming
+            })
+        } catch (e: RemoteException) {
+            notice = "IPC failed: ${e.message}"
+            bound = false
+            boundState = false
+        }
+    }
+
+    private fun bindEngine() {
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, LiteRtInferenceService::class.java)
+        ctx.startService(intent)
+        ctx.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+    }
+
+    private fun unbindAndRebindLater() {
+        val ctx = getApplication<Application>()
+        if (bound) runCatching { ctx.unbindService(connection) }
+        bound = false
+        boundState = false
+        outbound = null
+        resolvedBackend = "none"
+        mainHandler.postDelayed({
+            bindEngine()
+            refreshModels()
+        }, 1500)
+    }
+
+    private fun nowLabel(): String {
+        val t = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        return "Today, $t"
+    }
+}
+
+data class ModelCardState(
+    val key: String,
+    val name: String,
+    val fileName: String,
+    val description: String,
+    val approximateBytes: Long,
+    val preset: ModelPreset?,
+    val mode: ModelMode,
+    val status: String,
+    val detail: String,
+    val progress: Float,
+    val custom: Boolean
+)
+
+data class MatrixRow(
+    val backend: String,
+    val coldMs: Long,
+    val ttftMs: Long,
+    val decodeTps: Float,
+    val peakRss: Long,
+    val peakNative: Long,
+    val note: String
+)

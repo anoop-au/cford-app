@@ -3,6 +3,7 @@ package com.example.litertsm8850.data
 import android.content.ContentResolver
 import android.net.Uri
 import android.os.StatFs
+import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -47,10 +48,19 @@ val MODEL_PRESETS = listOf(
     )
 )
 
+/**
+ * Result of a download attempt. [supportsResume] is false when the server ignored Range
+ * and returned 200 — UI should label the control "Cancel" instead of "Pause".
+ */
+data class DownloadResult(
+    val file: File,
+    val supportsResume: Boolean
+)
+
 class ModelRepository(private val contentResolver: ContentResolver, filesDir: File) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
         .build()
 
     private val modelsDir = File(filesDir, "models").apply { mkdirs() }
@@ -62,45 +72,108 @@ class ModelRepository(private val contentResolver: ContentResolver, filesDir: Fi
 
     fun availableBytes(): Long = StatFs(modelsDir.absolutePath).availableBytes
 
+    fun partialFile(fileName: String) = File(modelsDir, "$fileName.part")
+
+    fun delete(file: File): Boolean {
+        val part = File(file.parentFile, file.name + ".part")
+        part.delete()
+        return file.delete()
+    }
+
+    fun deletePartial(fileName: String): Boolean = partialFile(fileName).delete()
+
+    /**
+     * Download with throttled progress, HTTP Range resume when a `.part` exists, and
+     * free-space check. Progress fires at most every 200 ms or 0.5% delta, plus 1.0f at end.
+     */
     suspend fun download(
         preset: ModelPreset,
         onProgress: (Float) -> Unit
-    ): File = withContext(Dispatchers.IO) {
+    ): DownloadResult = withContext(Dispatchers.IO) {
         val target = resolveModelPath(preset.fileName)
-        val request = Request.Builder().url(preset.url).build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code} for ${preset.url}")
-            val body = response.body ?: throw IllegalStateException("Empty response body")
-            val total = if (body.contentLength() > 0) body.contentLength() else preset.approximateBytes
-            if (availableBytes() < total * 1.15) {
+        val temp = partialFile(preset.fileName)
+        val existing = if (temp.exists()) temp.length() else 0L
+
+        val requestBuilder = Request.Builder().url(preset.url)
+        if (existing > 0L) {
+            requestBuilder.header("Range", "bytes=$existing-")
+        }
+        val response = client.newCall(requestBuilder.build()).execute()
+        response.use { resp ->
+            if (!resp.isSuccessful && resp.code != 206) {
+                throw IllegalStateException("HTTP ${resp.code} for ${preset.url}")
+            }
+            val body = resp.body ?: throw IllegalStateException("Empty response body")
+            val supportsResume = resp.code == 206
+            val contentLen = body.contentLength()
+            val total = when {
+                supportsResume && contentLen > 0 -> existing + contentLen
+                contentLen > 0 -> contentLen
+                else -> preset.approximateBytes
+            }
+
+            // Full restart if server ignored Range
+            if (existing > 0L && !supportsResume) {
+                temp.delete()
+            }
+            val startAt = if (supportsResume) existing else 0L
+            if (availableBytes() < (total - startAt) * 1.15) {
                 throw IllegalStateException(
-                    "Not enough free space: need ${total / 1_000_000} MB, have ${availableBytes() / 1_000_000} MB"
+                    "Not enough free space: need ${(total - startAt) / 1_000_000} MB, have ${availableBytes() / 1_000_000} MB"
                 )
             }
-            val temp = File(modelsDir, preset.fileName + ".part")
-            var written = 0L
-            temp.sink().buffer().use { sink ->
+
+            var written = startAt
+            var lastEmitMs = 0L
+            var lastEmitPct = -1f
+            fun emit(force: Boolean = false) {
+                val pct = (written.toFloat() / total.coerceAtLeast(1L)).coerceIn(0f, 1f)
+                val now = System.currentTimeMillis()
+                if (force ||
+                    now - lastEmitMs >= 200L ||
+                    pct - lastEmitPct >= 0.005f
+                ) {
+                    lastEmitMs = now
+                    lastEmitPct = pct
+                    onProgress(pct)
+                }
+            }
+
+            val sink = if (supportsResume && startAt > 0L) {
+                temp.sink(append = true).buffer()
+            } else {
+                temp.sink(append = false).buffer()
+            }
+            sink.use { buffered ->
                 val source = body.source()
                 val buffer = Buffer()
                 while (true) {
                     coroutineContext.ensureActive()
                     val read = source.read(buffer, 64 * 1024)
                     if (read == -1L) break
-                    sink.write(buffer, read)
+                    buffered.write(buffer, read)
                     written += read
-                    onProgress((written.toFloat() / total).coerceIn(0f, 1f))
+                    emit()
                 }
-                sink.flush()
+                buffered.flush()
             }
+            onProgress(1.0f)
+
             if (!temp.renameTo(target)) {
                 temp.copyTo(target, overwrite = true)
                 temp.delete()
             }
+            DownloadResult(target, supportsResume || existing == 0L)
         }
-        target
     }
 
     suspend fun importFromUri(uri: Uri, fileName: String): File = withContext(Dispatchers.IO) {
+        val size = queryUriSize(uri)
+        if (size > 0L && availableBytes() < size * 1.15) {
+            throw IllegalStateException(
+                "Not enough free space: need ${size / 1_000_000} MB, have ${availableBytes() / 1_000_000} MB"
+            )
+        }
         val target = resolveModelPath(fileName)
         val input = contentResolver.openInputStream(uri)
             ?: throw IllegalStateException("Cannot open $uri")
@@ -110,5 +183,15 @@ class ModelRepository(private val contentResolver: ContentResolver, filesDir: Fi
         target
     }
 
-    fun delete(file: File): Boolean = file.delete()
+    private fun queryUriSize(uri: Uri): Long {
+        contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.SIZE)
+                if (idx >= 0 && !c.isNull(idx)) return c.getLong(idx)
+            }
+        }
+        return runCatching {
+            contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+        }.getOrDefault(-1L)
+    }
 }

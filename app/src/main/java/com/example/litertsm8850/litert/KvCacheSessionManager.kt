@@ -7,7 +7,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * can rotate the session before the KV cache overflows the context window.
  */
 class KvCacheSessionManager(
-    private val maxTokens: Int = 4096,
+    private val maxTokens: Int = 2048,
     private val rotateThresholdPct: Float = 0.75f
 ) {
     private val usedTokens = AtomicInteger(0)
@@ -24,4 +24,6 @@ class KvCacheSessionManager(
     fun snapshot(): Int = usedTokens.get()
 
     val max: Int get() = maxTokens
+
+    val rotateAt: Int get() = (maxTokens * rotateThresholdPct).toInt()
 }
