@@ -110,11 +110,26 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun LiteRtRoot(vm: LiteRtViewModel) {
-    BoxWithConstraints(Modifier.fillMaxSize().background(Lr.Bg)) {
-        val twoPane = maxWidth >= 700.dp
-        Column(
+    BoxWithConstraints(
+        Modifier
+            .fillMaxSize()
+            .background(Lr.BgDeep)
+    ) {
+        // Mockup is a single phone column. On wide Fold: Chat/Bench can add a telemetry rail;
+        // Models always stays full-width single column (no half-width card squeeze).
+        val wide = maxWidth >= 700.dp
+        val twoPane = wide && (vm.tab == AppTab.Chat || vm.tab == AppTab.Bench)
+        val shellMod = if (wide && !twoPane) {
             Modifier
-                .fillMaxSize()
+                .fillMaxHeight()
+                .widthIn(max = 520.dp)
+                .align(Alignment.TopCenter)
+        } else {
+            Modifier.fillMaxSize()
+        }
+        Column(
+            shellMod
+                .background(Lr.Bg)
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
@@ -126,14 +141,14 @@ private fun LiteRtRoot(vm: LiteRtViewModel) {
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp)
                 ) {
-                    Box(Modifier.weight(1.1f).fillMaxHeight().padding(end = 8.dp)) {
+                    Box(Modifier.weight(1.15f).fillMaxHeight().padding(end = 10.dp)) {
                         when (vm.tab) {
                             AppTab.Chat -> ChatPane(vm)
                             AppTab.Bench -> BenchPane(vm)
                             AppTab.Models -> ModelsPane(vm)
                         }
                     }
-                    Box(Modifier.weight(0.9f).fillMaxHeight().padding(start = 8.dp)) {
+                    Box(Modifier.weight(0.85f).fillMaxHeight().padding(start = 6.dp)) {
                         LiveTelemetryPane(vm)
                     }
                 }
@@ -486,36 +501,6 @@ private fun ChatComposer(vm: LiteRtViewModel) {
                 )
             }
             Spacer(Modifier.weight(1f))
-            Text(
-                if (vm.stressKeepKv) "Keep KV" else "Reset KV/turn",
-                color = Lr.Muted,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Lr.Surface)
-                    .clickable { vm.stressKeepKv = !vm.stressKeepKv }
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
-            )
-        }
-        Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf(0, 512, 1024, 1536).forEach { n ->
-                val selected = vm.longPrefillTokens == n
-                val label = if (n == 0) "Prefill off" else "P$n"
-                Text(
-                    label,
-                    color = if (selected) Lr.TealDark else Color(0xFF9FB0BE),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(if (selected) Lr.Teal else Lr.Surface)
-                        .clickable { vm.longPrefillTokens = n }
-                        .padding(horizontal = 10.dp, vertical = 5.dp)
-                )
-            }
-        }
-        Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Tiny("Load Model") { vm.loadModel() }
             Tiny("Reset KV") { vm.resetKv() }
             Tiny("Stop & Purge", danger = true) { vm.stopAndPurge() }
@@ -801,23 +786,12 @@ private fun ModelsPane(vm: LiteRtViewModel) {
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text("On-device models", color = Lr.Muted, fontSize = 13.sp)
-            Text("${vm.modelCards.size} models", color = Lr.Muted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-        }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            UiBackend.entries.forEach { be ->
-                val sel = vm.selectedBackend == be
-                Text(
-                    be.wire,
-                    color = if (sel) Lr.TealDark else Color(0xFF9FB0BE),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(if (sel) Lr.Teal else Lr.Surface)
-                        .clickable { vm.selectedBackend = be }
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                )
-            }
+            Text(
+                "${vm.modelCards.size} models",
+                color = Lr.Muted,
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace
+            )
         }
         vm.modelCards.forEach { m -> ModelCard(vm, m) }
         Row(
@@ -825,15 +799,32 @@ private fun ModelsPane(vm: LiteRtViewModel) {
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
                 .background(Color(0xFF101A23))
-                .padding(12.dp),
+                .padding(horizontal = 12.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(Icons.Default.Memory, null, tint = Lr.Teal, modifier = Modifier.size(15.dp))
             Spacer(Modifier.width(8.dp))
-            Text("Downloads survive fold/rotate via ViewModel.", color = Lr.Muted, fontSize = 12.sp)
+            Text(
+                "Downloads run in the background while you chat.",
+                color = Lr.Muted,
+                fontSize = 12.sp
+            )
         }
-        Pill("Import .litertlm", filled = false, modifier = Modifier.fillMaxWidth()) {
-            pickModel.launch(arrayOf("*/*"))
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .border(1.dp, Color(0xFF2A3B4B), RoundedCornerShape(14.dp))
+                .clickable { pickModel.launch(arrayOf("*/*")) }
+                .padding(vertical = 14.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                "Import .litertlm",
+                color = Lr.Text,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
+            )
         }
     }
 }
@@ -858,6 +849,7 @@ private fun ModelCard(vm: LiteRtViewModel, m: ModelCardState) {
         ModelMode.Ready -> "Load"
         ModelMode.Needs -> "Download"
     }
+    val sizeLabel = modelSizeLabel(m)
     Column(
         Modifier
             .fillMaxWidth()
@@ -866,23 +858,47 @@ private fun ModelCard(vm: LiteRtViewModel, m: ModelCardState) {
             .padding(16.dp)
     ) {
         Row(verticalAlignment = Alignment.Top) {
-            Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(m.name, color = Lr.Text, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                    Spacer(Modifier.width(8.dp))
+            Column(Modifier.weight(1f).padding(end = 10.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        displayModelName(m),
+                        color = Lr.Text,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
                     StatusPill(m.status, statusColor, statusBg)
                 }
                 Text(
-                    "${m.description.substringBefore('(').trim()} · ${m.detail}",
+                    "$sizeLabel · ${m.detail}",
                     color = Lr.Muted,
                     fontSize = 12.sp,
-                    modifier = Modifier.padding(top = 4.dp)
+                    modifier = Modifier.padding(top = 4.dp),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             when (m.mode) {
                 ModelMode.Loaded -> Pill(action, outlined = true) { vm.stopAndPurge() }
                 ModelMode.Needs, ModelMode.Downloading -> {
                     if (m.preset != null) Pill(action, filled = true) { vm.startDownload(m.preset) }
+                    else if (m.custom) {
+                        Text(
+                            "Delete",
+                            color = Lr.Danger,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { vm.deleteModel(m.fileName) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                    }
                 }
                 ModelMode.Ready -> Pill(action) {
                     if (m.preset != null) vm.loadPreset(m.preset)
@@ -916,10 +932,14 @@ private fun ModelCard(vm: LiteRtViewModel, m: ModelCardState) {
             Row(Modifier.padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.Storage, null, tint = Lr.Muted, modifier = Modifier.size(13.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Requires ${vm.formatSize(m.approximateBytes)} free space", color = Lr.Muted, fontSize = 11.sp)
+                Text(
+                    "Requires ${vm.formatSize(m.approximateBytes)} free space",
+                    color = Lr.Muted,
+                    fontSize = 11.sp
+                )
             }
         }
-        if (m.custom || m.mode == ModelMode.Ready) {
+        if (m.custom && m.mode != ModelMode.Needs) {
             Text(
                 "Delete",
                 color = Lr.Danger,
@@ -932,6 +952,31 @@ private fun ModelCard(vm: LiteRtViewModel, m: ModelCardState) {
         }
     }
 }
+
+private fun displayModelName(m: ModelCardState): String {
+    val raw = m.name
+        .removeSuffix(" SM8850")
+        .removeSuffix(" sm8850")
+    return raw
+}
+
+private fun modelSizeLabel(m: ModelCardState): String {
+    val desc = m.description.lowercase()
+    return when {
+        "vision" in desc || m.fileName.contains("FastVLM", ignoreCase = true) ->
+            "0.5B · Vision"
+        m.fileName.contains("Qwen", ignoreCase = true) ->
+            "0.8B · Text"
+        m.fileName.contains("gemma", ignoreCase = true) || m.fileName.contains("E2B", ignoreCase = true) ->
+            "2B · Text"
+        m.custom -> "Imported · ${formatBytesShort(m.approximateBytes)}"
+        else -> formatBytesShort(m.approximateBytes)
+    }
+}
+
+private fun formatBytesShort(bytes: Long): String =
+    if (bytes >= 1_000_000_000L) String.format(Locale.US, "%.2f GB", bytes / 1e9)
+    else "${bytes / 1_000_000} MB"
 
 @Composable
 private fun SettingsSheet(vm: LiteRtViewModel) {
@@ -986,6 +1031,41 @@ private fun SettingsSheet(vm: LiteRtViewModel) {
                             .clip(RoundedCornerShape(999.dp))
                             .background(if (sel) Lr.Teal else Color(0xFF1E2D3B))
                             .clickable { vm.selectedBackend = be }
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                    )
+                }
+            }
+            Text("Stress KV policy", color = Lr.Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 16.dp))
+            Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(true to "Keep KV", false to "Reset each turn").forEach { (keep, label) ->
+                    val sel = vm.stressKeepKv == keep
+                    Text(
+                        label,
+                        color = if (sel) Lr.TealDark else Lr.Text,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (sel) Lr.Teal else Color(0xFF1E2D3B))
+                            .clickable { vm.stressKeepKv = keep }
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                    )
+                }
+            }
+            Text("Long prefill probe", color = Lr.Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 16.dp))
+            Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(0, 512, 1024, 1536).forEach { n ->
+                    val sel = vm.longPrefillTokens == n
+                    val label = if (n == 0) "Off" else "$n"
+                    Text(
+                        label,
+                        color = if (sel) Lr.TealDark else Lr.Text,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (sel) Lr.Teal else Color(0xFF1E2D3B))
+                            .clickable { vm.longPrefillTokens = n }
                             .padding(horizontal = 14.dp, vertical = 8.dp)
                     )
                 }
