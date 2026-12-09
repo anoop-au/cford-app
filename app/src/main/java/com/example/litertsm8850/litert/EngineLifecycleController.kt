@@ -4,14 +4,15 @@ import android.content.Context
 import android.os.Bundle
 import android.os.Debug
 import android.os.PowerManager
-import android.os.SystemClock
 import com.example.litertsm8850.ipc.AiServiceContract
 import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.Message
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -37,7 +38,8 @@ class EngineLifecycleController(
         Thread(r, "EngineSingleThread").apply { isDaemon = true }
     }
     val dispatcher = engineThread.asCoroutineDispatcher()
-    private val scope = CoroutineScope(SupervisorJob() + dispatcher)
+    private val controllerJob = SupervisorJob()
+    private val scope = CoroutineScope(controllerJob + dispatcher)
 
     private val mutex = Mutex()
     private var engine: Engine? = null
@@ -124,12 +126,24 @@ class EngineLifecycleController(
         }
     }
 
-    suspend fun streamPrompt(prompt: String, statusCallback: (Bundle) -> Unit) =
-        withContext(dispatcher) {
-            mutex.withLock {
-                streamPromptUnlocked(prompt, statusCallback, stressTurn = -1, stressTotal = -1)
-            }
+    /**
+     * @return true on successful completion, false on error / cancel / missing model.
+     */
+    suspend fun streamPrompt(
+        prompt: String,
+        statusCallback: (Bundle) -> Unit,
+        imagePath: String? = null
+    ): Boolean = withContext(dispatcher) {
+        mutex.withLock {
+            streamPromptUnlocked(
+                prompt = prompt,
+                statusCallback = statusCallback,
+                stressTurn = -1,
+                stressTotal = -1,
+                imagePath = imagePath
+            )
         }
+    }
 
     suspend fun resetKvCache(statusCallback: (Bundle) -> Unit) = withContext(dispatcher) {
         mutex.withLock {
@@ -147,6 +161,7 @@ class EngineLifecycleController(
     ) = withContext(dispatcher) {
         cancelRequested.set(false)
         val n = turns.coerceIn(1, 500)
+        var aborted = false
         for (i in 0 until n) {
             if (cancelRequested.get() || !currentCoroutineContext().isActive) {
                 statusCallback(Bundle().apply {
@@ -155,7 +170,8 @@ class EngineLifecycleController(
                     putInt(AiServiceContract.KEY_STRESS_TURN, i)
                     putInt(AiServiceContract.KEY_STRESS_TOTAL, n)
                 })
-                return@withContext
+                aborted = true
+                break
             }
             if (!keepKv && i > 0) {
                 mutex.withLock { recycleConversationUnlocked() }
@@ -163,22 +179,29 @@ class EngineLifecycleController(
             val base = promptTemplate?.takeIf { it.isNotBlank() }
                 ?: "Stress turn ${i + 1}: reply with one short sentence."
             val prompt = if (promptTemplate.isNullOrBlank()) base else "$base\n[turn ${i + 1}/$n]"
-            mutex.withLock {
+            val ok = mutex.withLock {
                 streamPromptUnlocked(
                     prompt = prompt,
                     statusCallback = statusCallback,
                     stressTurn = i + 1,
                     stressTotal = n,
-                    finalOfStress = i == n - 1
+                    imagePath = null
                 )
             }
+            if (!ok) {
+                // streamPromptUnlocked already emitted error/cancel + STRESS_FINAL when needed
+                aborted = true
+                break
+            }
         }
-        statusCallback(Bundle().apply {
-            putString(AiServiceContract.KEY_STATUS, "Stress test complete: $n turns")
-            putBoolean(AiServiceContract.KEY_STRESS_FINAL, true)
-            putInt(AiServiceContract.KEY_STRESS_TURN, n)
-            putInt(AiServiceContract.KEY_STRESS_TOTAL, n)
-        })
+        if (!aborted) {
+            statusCallback(Bundle().apply {
+                putString(AiServiceContract.KEY_STATUS, "Stress test complete: $n turns")
+                putBoolean(AiServiceContract.KEY_STRESS_FINAL, true)
+                putInt(AiServiceContract.KEY_STRESS_TURN, n)
+                putInt(AiServiceContract.KEY_STRESS_TOTAL, n)
+            })
+        }
         reportTelemetry()
     }
 
@@ -226,6 +249,9 @@ class EngineLifecycleController(
     /**
      * Cancel active work, wait up to [timeoutMs] for the engine mutex, then close
      * conversation/engine safely. Does NOT shut down the dispatcher (caller may kill process).
+     *
+     * On timeout we **do not** call [teardownUnlocked] — racing native close() while
+     * EngineSingleThread is still inside JNI is a SIGSEGV risk. Process death reclaims memory.
      */
     suspend fun closeGracefully(timeoutMs: Long = 1_500L) {
         cancelRequested.set(true)
@@ -237,11 +263,20 @@ class EngineLifecycleController(
             }
         } == true
         if (!acquired) {
-            Timber.w("closeGracefully timed out waiting for mutex; forcing teardown")
-            teardownUnlocked()
+            Timber.w(
+                "closeGracefully timed out waiting for mutex; skipping forced teardown " +
+                    "(process kill will reclaim native state)"
+            )
+            // Leave engine/conversation references; killProcess follows. Null labels so UI
+            // status does not claim a live backend after Unloaded.
+            resolvedBackend = null
+            resolvedBackendLabel = "none"
+        } else {
+            resolvedBackend = null
+            resolvedBackendLabel = "none"
         }
-        resolvedBackend = null
-        resolvedBackendLabel = "none"
+        // Cancel scoped jobs so isActive checks fail; do not shutdownNow here if kill is imminent.
+        controllerJob.cancel()
     }
 
     fun close() {
@@ -255,20 +290,34 @@ class EngineLifecycleController(
         conversation = null
         resolvedBackend = null
         resolvedBackendLabel = "none"
+        controllerJob.cancel()
         runCatching { engineThread.shutdownNow() }
     }
 
+    /**
+     * @return true if generation completed (including empty cancel-free success),
+     *         false on missing model, cancel, or error.
+     */
     private suspend fun streamPromptUnlocked(
         prompt: String,
         statusCallback: (Bundle) -> Unit,
         stressTurn: Int,
         stressTotal: Int,
-        finalOfStress: Boolean = true
-    ) {
+        imagePath: String? = null
+    ): Boolean {
         val conv = conversation
         if (conv == null) {
             statusCallback(status("No model loaded"))
-            return
+            if (stressTurn > 0) {
+                statusCallback(Bundle().apply {
+                    putString(AiServiceContract.KEY_STATUS, "Error")
+                    putString(AiServiceContract.KEY_ERROR, "No model loaded")
+                    putBoolean(AiServiceContract.KEY_STRESS_FINAL, true)
+                    putInt(AiServiceContract.KEY_STRESS_TURN, stressTurn)
+                    putInt(AiServiceContract.KEY_STRESS_TOTAL, stressTotal)
+                })
+            }
+            return false
         }
         cancelRequested.set(false)
         val startedAt = System.nanoTime()
@@ -280,11 +329,12 @@ class EngineLifecycleController(
                 it.putInt(AiServiceContract.KEY_STRESS_TOTAL, stressTotal)
             }
         })
-        try {
-            conv.sendMessageAsync(Message.of(prompt)).collect { chunk ->
+        return try {
+            val message = buildUserMessage(prompt, imagePath)
+            conv.sendMessageAsync(message).collect { chunk ->
                 if (!scope.isActive || cancelRequested.get()) {
                     runCatching { conv.cancelProcess() }
-                    return@collect
+                    throw CancellationException("stream cancelled")
                 }
                 if (firstTokenNs < 0) firstTokenNs = System.nanoTime()
                 chunks++
@@ -303,7 +353,6 @@ class EngineLifecycleController(
             val elapsedMs = (endNs - startedAt) / 1_000_000
             val ttftMs = if (firstTokenNs > 0) (firstTokenNs - startedAt) / 1_000_000 else -1L
             val decodeMs = if (firstTokenNs > 0) (endNs - firstTokenNs) / 1_000_000 else 0L
-            // Decode tok/s from first→last token; single-chunk turns count as 1.
             val decodeToks = (chunks - 1).coerceAtLeast(if (chunks > 0) 1 else 0)
             val decodeTps = if (decodeMs > 0 && decodeToks > 0) {
                 decodeToks * 1000f / decodeMs
@@ -331,7 +380,7 @@ class EngineLifecycleController(
                 if (stressTurn > 0) {
                     putInt(AiServiceContract.KEY_STRESS_TURN, stressTurn)
                     putInt(AiServiceContract.KEY_STRESS_TOTAL, stressTotal)
-                    // Only the last turn (or cancel path) sets STRESS_FINAL from runStressTest.
+                    // Intermediate stress turns stay non-final; runStressTest emits final.
                     putBoolean(AiServiceContract.KEY_STRESS_FINAL, false)
                 } else {
                     putBoolean(AiServiceContract.KEY_STRESS_FINAL, true)
@@ -343,10 +392,20 @@ class EngineLifecycleController(
                 statusCallback(status("Context window nearing limit - session recycled"))
             }
             reportTelemetry()
-            // silence unused when stress intermediate
-            if (finalOfStress && stressTurn > 0) {
-                // final flag set by runStressTest wrapper
-            }
+            true
+        } catch (ce: CancellationException) {
+            if (!cancelRequested.get()) throw ce
+            Timber.i("streamPrompt cancelled by user")
+            statusCallback(Bundle().apply {
+                putString(AiServiceContract.KEY_STATUS, "Cancelled")
+                putString(AiServiceContract.KEY_STREAM_FINAL, "cancelled")
+                putBoolean(AiServiceContract.KEY_STRESS_FINAL, true)
+                if (stressTurn > 0) {
+                    putInt(AiServiceContract.KEY_STRESS_TURN, stressTurn)
+                    putInt(AiServiceContract.KEY_STRESS_TOTAL, stressTotal)
+                }
+            })
+            false
         } catch (t: Throwable) {
             Timber.e(t, "streamPrompt failed")
             broadcastError(t.message ?: t.toString())
@@ -355,7 +414,24 @@ class EngineLifecycleController(
                 putString(AiServiceContract.KEY_ERROR, t.message ?: t.toString())
                 putString(AiServiceContract.KEY_STREAM_FINAL, "error")
                 putBoolean(AiServiceContract.KEY_STRESS_FINAL, true)
+                if (stressTurn > 0) {
+                    putInt(AiServiceContract.KEY_STRESS_TURN, stressTurn)
+                    putInt(AiServiceContract.KEY_STRESS_TOTAL, stressTotal)
+                }
             })
+            false
+        }
+    }
+
+    private fun buildUserMessage(prompt: String, imagePath: String?): Message {
+        val path = imagePath?.takeIf { it.isNotBlank() && File(it).isFile }
+        return if (path != null) {
+            Message.of(
+                Content.Text(prompt),
+                Content.ImageFile(path)
+            )
+        } else {
+            Message.user(prompt)
         }
     }
 
@@ -430,8 +506,6 @@ class EngineLifecycleController(
     }.getOrDefault(PowerManager.THERMAL_STATUS_NONE)
 
     private fun readBatteryTempC(): Float = runCatching {
-        // BatteryManager EXTRA_TEMPERATURE is in tenths of a degree C via sticky broadcast;
-        // fall back to thermal zone if unavailable.
         val intent = context.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
         val tenths = intent?.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
         if (tenths >= 0) tenths / 10f else -1f

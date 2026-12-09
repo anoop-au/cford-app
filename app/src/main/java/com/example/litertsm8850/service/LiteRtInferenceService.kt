@@ -13,7 +13,6 @@ import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.os.RemoteException
-import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.example.litertsm8850.R
 import com.example.litertsm8850.ipc.AiServiceContract
@@ -86,8 +85,9 @@ class LiteRtInferenceService : Service() {
                 }
                 IpcKeys.MSG_PROMPT -> {
                     val prompt = msg.data.getString(IpcKeys.KEY_PROMPT) ?: return
+                    val imagePath = msg.data.getString(IpcKeys.KEY_IMAGE_PATH)
                     serviceScope.launch {
-                        engineController.streamPrompt(prompt, ::broadcastStatus)
+                        engineController.streamPrompt(prompt, ::broadcastStatus, imagePath)
                     }
                 }
                 IpcKeys.MSG_RUN_STRESS_TEST -> {
@@ -203,8 +203,9 @@ class LiteRtInferenceService : Service() {
                 putInt(IpcKeys.KEY_KV_TOKENS, 0)
                 putInt(IpcKeys.KEY_MAX_TOKENS, EngineLifecycleController.DEFAULT_MAX_TOKENS)
             })
-            // Yield so Binder can flush the Unloaded status before process death.
-            SystemClock.sleep(80)
+            // Non-blocking yield so Binder can flush Unloaded before process death.
+            // Never SystemClock.sleep on Main.immediate — that freezes the :ai looper.
+            delay(80)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             android.os.Process.killProcess(android.os.Process.myPid())

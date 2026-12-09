@@ -254,8 +254,15 @@ private fun AppHeader(vm: LiteRtViewModel) {
 private fun ChatPane(vm: LiteRtViewModel) {
     val listState = rememberLazyListState()
     val lastText = vm.messages.lastOrNull()?.text?.length ?: 0
+    // Snap (not animate) while streaming to avoid cancel/restart jitter every 24ms flush.
     LaunchedEffect(vm.messages.size, vm.sending, lastText) {
-        if (vm.messages.isNotEmpty()) listState.animateScrollToItem(vm.messages.lastIndex)
+        if (vm.messages.isEmpty()) return@LaunchedEffect
+        val last = vm.messages.lastIndex
+        val nearBottom = !listState.canScrollForward ||
+            listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index == last
+        if (nearBottom || vm.sending) {
+            listState.scrollToItem(last)
+        }
     }
     Column(Modifier.fillMaxSize()) {
         ActiveModelCard(vm)
@@ -451,7 +458,7 @@ private fun ActiveModelCard(vm: LiteRtViewModel) {
                         trackColor = Color(0xFF0B131B)
                     )
                 }
-                val pauseLabel = if (vm.downloadSupportsResume) "Pause" else "Cancel"
+                val pauseLabel = if (downloading.supportsResume) "Pause" else "Cancel"
                 Text(
                     pauseLabel,
                     color = Lr.Amber,
@@ -469,9 +476,7 @@ private fun ActiveModelCard(vm: LiteRtViewModel) {
 @Composable
 private fun ChatComposer(vm: LiteRtViewModel) {
     val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        if (uri != null) {
-            vm.notice = "Image selected (vision path when FastVLM loaded): ${uri.lastPathSegment}"
-        }
+        vm.setPendingImage(uri)
     }
     Column(
         Modifier
@@ -504,12 +509,35 @@ private fun ChatComposer(vm: LiteRtViewModel) {
             Tiny("Load Model") { vm.loadModel() }
             Tiny("Reset KV") { vm.resetKv() }
             Tiny("Stop & Purge", danger = true) { vm.stopAndPurge() }
-            if (vm.sending) {
-                Tiny("Stop", danger = true) { vm.cancelGeneration() }
-            }
         }
         if (vm.notice.isNotBlank()) {
             Text(vm.notice, color = Lr.Teal, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+        }
+        if (vm.pendingImageUri != null) {
+            Row(
+                Modifier.padding(top = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.Image, null, tint = Lr.Teal, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    vm.pendingImageLabel ?: "image",
+                    color = Lr.Muted,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    "Clear",
+                    color = Lr.Danger,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clickable { vm.clearPendingImage() }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
         }
         Row(Modifier.padding(top = 10.dp), verticalAlignment = Alignment.Bottom) {
             IconButton(onClick = { pickImage.launch("image/*") }) {
@@ -518,7 +546,13 @@ private fun ChatComposer(vm: LiteRtViewModel) {
             TextField(
                 value = vm.draft,
                 onValueChange = { vm.draft = it },
-                placeholder = { Text("Ask on-device AI…", color = Color(0xFF64798A)) },
+                placeholder = {
+                    Text(
+                        if (vm.pendingImageUri != null) "Caption or ask about the image…"
+                        else "Ask on-device AI…",
+                        color = Color(0xFF64798A)
+                    )
+                },
                 modifier = Modifier.weight(1f).clip(RoundedCornerShape(14.dp)),
                 colors = TextFieldDefaults.colors(
                     focusedContainerColor = Lr.Surface,
@@ -547,11 +581,12 @@ private fun ChatComposer(vm: LiteRtViewModel) {
                     Text("STOP", color = Lr.Danger, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 }
             } else {
+                val canSend = vm.draft.isNotBlank() || vm.pendingImageUri != null
                 Row(
                     Modifier
                         .clip(RoundedCornerShape(14.dp))
-                        .background(if (vm.draft.isBlank()) Lr.Teal.copy(alpha = 0.35f) else Lr.Teal)
-                        .clickable(enabled = vm.draft.isNotBlank()) { vm.sendPrompt() }
+                        .background(if (!canSend) Lr.Teal.copy(alpha = 0.35f) else Lr.Teal)
+                        .clickable(enabled = canSend) { vm.sendPrompt() }
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -845,7 +880,7 @@ private fun ModelCard(vm: LiteRtViewModel, m: ModelCardState) {
     }
     val action = when (m.mode) {
         ModelMode.Loaded -> "Unload"
-        ModelMode.Downloading -> if (vm.downloadSupportsResume) "Pause" else "Cancel"
+        ModelMode.Downloading -> if (m.supportsResume) "Pause" else "Cancel"
         ModelMode.Ready -> "Load"
         ModelMode.Needs -> "Download"
     }

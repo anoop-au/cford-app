@@ -85,10 +85,14 @@ class ModelRepository(private val contentResolver: ContentResolver, filesDir: Fi
     /**
      * Download with throttled progress, HTTP Range resume when a `.part` exists, and
      * free-space check. Progress fires at most every 200 ms or 0.5% delta, plus 1.0f at end.
+     *
+     * [onSupportsResume] is invoked as soon as response headers arrive (before the body
+     * read loop) so the UI can switch Pause ↔ Cancel without waiting for completion.
      */
     suspend fun download(
         preset: ModelPreset,
-        onProgress: (Float) -> Unit
+        onProgress: (Float) -> Unit,
+        onSupportsResume: (Boolean) -> Unit = {}
     ): DownloadResult = withContext(Dispatchers.IO) {
         val target = resolveModelPath(preset.fileName)
         val temp = partialFile(preset.fileName)
@@ -104,19 +108,26 @@ class ModelRepository(private val contentResolver: ContentResolver, filesDir: Fi
                 throw IllegalStateException("HTTP ${resp.code} for ${preset.url}")
             }
             val body = resp.body ?: throw IllegalStateException("Empty response body")
-            val supportsResume = resp.code == 206
+            // 206 = Range honored; 200 with existing part means server ignored Range.
+            val supportsResume = when {
+                resp.code == 206 -> true
+                existing > 0L && resp.code == 200 -> false
+                else -> true // fresh download; Pause still meaningful if we keep .part
+            }
+            onSupportsResume(supportsResume)
+
             val contentLen = body.contentLength()
             val total = when {
-                supportsResume && contentLen > 0 -> existing + contentLen
+                resp.code == 206 && contentLen > 0 -> existing + contentLen
                 contentLen > 0 -> contentLen
                 else -> preset.approximateBytes
             }
 
             // Full restart if server ignored Range
-            if (existing > 0L && !supportsResume) {
+            if (existing > 0L && resp.code != 206) {
                 temp.delete()
             }
-            val startAt = if (supportsResume) existing else 0L
+            val startAt = if (resp.code == 206) existing else 0L
             if (availableBytes() < (total - startAt) * 1.15) {
                 throw IllegalStateException(
                     "Not enough free space: need ${(total - startAt) / 1_000_000} MB, have ${availableBytes() / 1_000_000} MB"
@@ -139,7 +150,7 @@ class ModelRepository(private val contentResolver: ContentResolver, filesDir: Fi
                 }
             }
 
-            val sink = if (supportsResume && startAt > 0L) {
+            val sink = if (resp.code == 206 && startAt > 0L) {
                 temp.sink(append = true).buffer()
             } else {
                 temp.sink(append = false).buffer()
@@ -163,10 +174,14 @@ class ModelRepository(private val contentResolver: ContentResolver, filesDir: Fi
                 temp.copyTo(target, overwrite = true)
                 temp.delete()
             }
-            DownloadResult(target, supportsResume || existing == 0L)
+            DownloadResult(target, supportsResume)
         }
     }
 
+    /**
+     * Import via `.part` temp then atomic rename so a failed/mid-stream copy never
+     * leaves a truncated `.litertlm` that [installedModels] would treat as ready.
+     */
     suspend fun importFromUri(uri: Uri, fileName: String): File = withContext(Dispatchers.IO) {
         val size = queryUriSize(uri)
         if (size > 0L && availableBytes() < size * 1.15) {
@@ -175,12 +190,24 @@ class ModelRepository(private val contentResolver: ContentResolver, filesDir: Fi
             )
         }
         val target = resolveModelPath(fileName)
-        val input = contentResolver.openInputStream(uri)
-            ?: throw IllegalStateException("Cannot open $uri")
-        input.use { source ->
-            target.outputStream().use { sink -> source.copyTo(sink) }
+        val part = partialFile(fileName)
+        part.delete()
+        try {
+            val input = contentResolver.openInputStream(uri)
+                ?: throw IllegalStateException("Cannot open $uri")
+            input.use { source ->
+                part.outputStream().use { sink -> source.copyTo(sink) }
+            }
+            if (!part.renameTo(target)) {
+                part.copyTo(target, overwrite = true)
+                part.delete()
+            }
+            target
+        } catch (t: Throwable) {
+            part.delete()
+            target.takeIf { it.exists() && it.length() == 0L }?.delete()
+            throw t
         }
-        target
     }
 
     private fun queryUriSize(uri: Uri): Long {

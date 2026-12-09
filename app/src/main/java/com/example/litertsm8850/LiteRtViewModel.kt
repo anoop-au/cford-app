@@ -74,7 +74,9 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
     var longPrefillTokens by mutableIntStateOf(0) // 0=off, 512/1024/1536
     var settingsMaxTokens by mutableIntStateOf(2048)
     var showSettings by mutableStateOf(false)
-    var downloadSupportsResume by mutableStateOf(true)
+    /** Content URI of an attached image (shown in composer; cleared after send). */
+    var pendingImageUri by mutableStateOf<Uri?>(null)
+    var pendingImageLabel by mutableStateOf<String?>(null)
 
     val messages = mutableStateListOf<ChatMsg>()
     val history = mutableStateListOf<BenchHistory>()
@@ -84,6 +86,8 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
     val purgeLoopLog = mutableStateListOf<String>()
 
     private val downloadJobs = mutableMapOf<String, Job>()
+    /** Per-file HTTP Range support; defaults true until headers arrive. */
+    private val resumeByFile = mutableMapOf<String, Boolean>()
     private var outbound: Messenger? = null
     private var bound = false
 
@@ -93,7 +97,7 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
     private var streamFlushJob: Job? = null
     private var streamStartedAtNs = 0L
     private var streamChunkCount = 0
-    private var pendingImageUri: Uri? = null
+    private var pendingImageCachePath: String? = null
 
     private val incoming = Messenger(object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
@@ -218,25 +222,53 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
         notice = "Cancel requested…"
     }
 
+    fun setPendingImage(uri: Uri?) {
+        pendingImageUri = uri
+        pendingImageLabel = uri?.lastPathSegment
+        pendingImageCachePath = null
+        notice = if (uri != null) {
+            "Image attached: ${uri.lastPathSegment ?: "image"} (sent with next prompt)"
+        } else {
+            "Image cleared"
+        }
+    }
+
+    fun clearPendingImage() {
+        pendingImageUri = null
+        pendingImageLabel = null
+        pendingImageCachePath?.let { runCatching { File(it).delete() } }
+        pendingImageCachePath = null
+    }
+
     fun sendPrompt() {
         val text = draft.trim()
-        if (text.isEmpty() || sending) return
+        if ((text.isEmpty() && pendingImageUri == null) || sending) return
         if (!modelLoaded) {
             notice = "Load a model first."
             return
         }
         notice = ""
         draft = ""
+        val imageUri = pendingImageUri
+        val imageLabel = pendingImageLabel
+        pendingImageUri = null
+        pendingImageLabel = null
         val prompt = if (longPrefillTokens > 0) {
             buildString {
-                append(text)
+                append(if (text.isBlank()) "Describe the image." else text)
                 append("\n\n")
                 // ~4 chars/token padding for long-prefill probe
                 val pad = "lorem ".repeat((longPrefillTokens * 4) / 6)
                 append(pad.take(longPrefillTokens * 4))
             }
-        } else text
-        messages.add(ChatMsg(idGen.getAndIncrement(), MsgRole.User, text))
+        } else {
+            if (text.isBlank()) "Describe the image." else text
+        }
+        val userShown = buildString {
+            append(if (text.isBlank()) "Describe the image." else text)
+            if (imageLabel != null) append("\n[image: $imageLabel]")
+        }
+        messages.add(ChatMsg(idGen.getAndIncrement(), MsgRole.User, userShown))
         sending = true
         streamingAssistantId = null
         streamBuf.clear()
@@ -244,6 +276,7 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
         streamStartedAtNs = System.nanoTime()
         val turns = benchRepeat
         if (turns > 1) {
+            // Multimodal stress not supported — text-only stress path
             stressActive = true
             stressTurn = 0
             stressTotal = turns
@@ -257,15 +290,38 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
             )
         } else {
             stressActive = false
-            sendIpc(IpcKeys.MSG_PROMPT, Bundle().apply { putString(IpcKeys.KEY_PROMPT, prompt) })
+            viewModelScope.launch {
+                val imagePath = imageUri?.let { cacheImageForIpc(it) }
+                pendingImageCachePath = imagePath
+                sendIpc(
+                    IpcKeys.MSG_PROMPT,
+                    Bundle().apply {
+                        putString(IpcKeys.KEY_PROMPT, prompt)
+                        if (imagePath != null) putString(IpcKeys.KEY_IMAGE_PATH, imagePath)
+                    }
+                )
+            }
         }
+    }
+
+    /** Copy content URI into app cache so :ai can open it as ImageFile. */
+    private suspend fun cacheImageForIpc(uri: Uri): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val dir = File(getApplication<Application>().cacheDir, "prompt_images").apply { mkdirs() }
+            val out = File(dir, "img_${System.currentTimeMillis()}.bin")
+            getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
+                out.outputStream().use { output -> input.copyTo(output) }
+            } ?: return@runCatching null
+            out.absolutePath
+        }.getOrNull()
     }
 
     fun startDownload(preset: ModelPreset) {
         if (downloadJobs[preset.fileName]?.isActive == true) {
             downloadJobs[preset.fileName]?.cancel()
             downloadJobs.remove(preset.fileName)
-            if (!downloadSupportsResume) {
+            val supports = resumeByFile[preset.fileName] ?: true
+            if (!supports) {
                 repo.deletePartial(preset.fileName)
                 notice = "${preset.name} download cancelled."
             } else {
@@ -275,21 +331,32 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         notice = "${preset.name} download started."
+        // Optimistic default until headers arrive
+        resumeByFile[preset.fileName] = true
         val job = viewModelScope.launch {
             runCatching {
-                val result = repo.download(preset) { p ->
-                    // Always hop to Main before SnapshotStateList mutation
-                    viewModelScope.launch(Dispatchers.Main.immediate) {
-                        updateModelProgress(preset.fileName, p)
+                val result = repo.download(
+                    preset = preset,
+                    onProgress = { p ->
+                        viewModelScope.launch(Dispatchers.Main.immediate) {
+                            updateModelProgress(preset.fileName, p)
+                        }
+                    },
+                    onSupportsResume = { supports ->
+                        viewModelScope.launch(Dispatchers.Main.immediate) {
+                            resumeByFile[preset.fileName] = supports
+                            updateModelSupportsResume(preset.fileName, supports)
+                        }
                     }
-                }
-                downloadSupportsResume = result.supportsResume
+                )
+                resumeByFile[preset.fileName] = result.supportsResume
                 activeModelPath = result.file.absolutePath
                 notice = "Downloaded ${preset.fileName}"
                 refreshModels()
             }.onFailure {
                 notice = if (it is kotlinx.coroutines.CancellationException) {
-                    if (!downloadSupportsResume) {
+                    val supports = resumeByFile[preset.fileName] ?: true
+                    if (!supports) {
                         repo.deletePartial(preset.fileName)
                         "${preset.name} download cancelled."
                     } else {
@@ -378,13 +445,12 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
             for (be in order) {
                 if (!isActive) break
                 selectedBackend = be
-                // Purge between runs
-                sendIpc(IpcKeys.MSG_STOP_AND_PURGE, Bundle.EMPTY)
-                delay(2_000)
-                // Rebind happens via unbindAndRebindLater if purge was from UI; for matrix we wait and rebind
-                if (!boundState) {
-                    bindEngine()
-                    delay(1_500)
+                // Same unbind path as stopAndPurge — avoids BIND_AUTO_CREATE race
+                // and clears stale modelLoaded before waitForStatus.
+                val rebound = purgeAndAwaitRebind(timeoutMs = 12_000)
+                if (!rebound) {
+                    matrixResults.add(MatrixRow(be.wire, -1, -1, 0f, 0, 0, "rebind failed"))
+                    continue
                 }
                 val loadDone = waitForStatus({ modelLoaded }, timeoutMs = 120_000) {
                     loadModel(path)
@@ -393,7 +459,6 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
                     matrixResults.add(MatrixRow(be.wire, -1, -1, 0f, 0, 0, "load failed"))
                     continue
                 }
-                coldLoadMs // already set
                 val cold = coldLoadMs
                 sending = true
                 streamStartedAtNs = System.nanoTime()
@@ -403,7 +468,7 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
                     IpcKeys.MSG_PROMPT,
                     Bundle().apply { putString(IpcKeys.KEY_PROMPT, "Matrix probe: reply with one short sentence.") }
                 )
-                waitForStatus({ !sending }, timeoutMs = 120_000) {}
+                val finished = waitForStatus({ !sending }, timeoutMs = 120_000) {}
                 matrixResults.add(
                     MatrixRow(
                         backend = be.wire,
@@ -412,7 +477,7 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
                         decodeTps = tokPerSec,
                         peakRss = peakRssMb,
                         peakNative = peakNativeMb,
-                        note = "ok"
+                        note = if (finished) "ok" else "timeout"
                     )
                 )
                 history.add(
@@ -437,32 +502,40 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
             notice = "Select a model path first."
             return
         }
+        if (sending || stressActive) {
+            notice = "Wait for current generation to finish."
+            return
+        }
         viewModelScope.launch {
             purgeLoopLog.clear()
             val path = activeModelPath
             repeat(cycles) { i ->
                 notice = "Purge loop ${i + 1}/$cycles — load"
                 if (!boundState) {
-                    bindEngine()
-                    delay(1500)
+                    val ok = waitForStatus({ boundState }, 10_000) { bindEngine() }
+                    if (!ok) {
+                        purgeLoopLog.add(0, "cycle ${i + 1}: bind failed")
+                        return@repeat
+                    }
                 }
-                waitForStatus({ modelLoaded }, 90_000) { loadModel(path) }
+                modelLoaded = false
+                val loaded = waitForStatus({ modelLoaded }, 90_000) { loadModel(path) }
+                if (!loaded) {
+                    purgeLoopLog.add(0, "cycle ${i + 1}: load failed")
+                    return@repeat
+                }
                 val beforeRss = rssMb
-                val beforeNat = nativeHeapMb
                 sending = true
                 sendIpc(IpcKeys.MSG_PROMPT, Bundle().apply {
                     putString(IpcKeys.KEY_PROMPT, "Purge-loop probe turn ${i + 1}. One short sentence.")
                 })
-                waitForStatus({ !sending }, 90_000) {}
+                val finished = waitForStatus({ !sending }, 90_000) {}
                 val midRss = rssMb
                 notice = "Purge loop ${i + 1}/$cycles — purge"
-                sendIpc(IpcKeys.MSG_STOP_AND_PURGE, Bundle.EMPTY)
-                delay(2_200)
-                if (!boundState) {
-                    bindEngine()
-                    delay(1_500)
-                }
-                val line = "cycle ${i + 1}: beforeRss=$beforeRss midRss=$midRss peakRss=$peakRssMb peakNat=$peakNativeMb"
+                val rebound = purgeAndAwaitRebind(timeoutMs = 12_000)
+                val line =
+                    "cycle ${i + 1}: beforeRss=$beforeRss midRss=$midRss peakRss=$peakRssMb " +
+                        "peakNat=$peakNativeMb finished=$finished rebound=$rebound"
                 purgeLoopLog.add(0, line)
                 history.add(
                     0,
@@ -478,6 +551,19 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
             notice = "Purge loop done — see Bench history."
             tab = AppTab.Bench
         }
+    }
+
+    /**
+     * Stop & purge with explicit unbind + delayed rebind (same as [stopAndPurge]),
+     * clearing [modelLoaded] first so waiters never succeed on a stale true.
+     */
+    private suspend fun purgeAndAwaitRebind(timeoutMs: Long): Boolean {
+        modelLoaded = false
+        sending = false
+        stressActive = false
+        sendIpc(IpcKeys.MSG_STOP_AND_PURGE, Bundle.EMPTY)
+        unbindAndRebindLater()
+        return waitForStatus({ boundState }, timeoutMs) {}
     }
 
     private suspend fun waitForStatus(
@@ -658,8 +744,15 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
             mode = ModelMode.Downloading,
             status = "Downloading",
             detail = detail,
-            progress = progress.coerceIn(0f, 1f)
+            progress = progress.coerceIn(0f, 1f),
+            supportsResume = resumeByFile[fileName] ?: m.supportsResume
         )
+    }
+
+    private fun updateModelSupportsResume(fileName: String, supports: Boolean) {
+        val idx = modelCards.indexOfFirst { it.fileName == fileName }
+        if (idx < 0) return
+        modelCards[idx] = modelCards[idx].copy(supportsResume = supports)
     }
 
     fun refreshModels() {
@@ -689,7 +782,10 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
                         status = "Downloading",
                         detail = existing?.detail ?: "Starting…",
                         progress = existing?.progress ?: 0f,
-                        custom = false
+                        custom = false,
+                        supportsResume = resumeByFile[preset.fileName]
+                            ?: existing?.supportsResume
+                            ?: true
                     )
                 }
                 file != null && activeModelPath == file.absolutePath && modelLoaded ->
@@ -817,7 +913,9 @@ data class ModelCardState(
     val status: String,
     val detail: String,
     val progress: Float,
-    val custom: Boolean
+    val custom: Boolean,
+    /** Per-download: false when server returned HTTP 200 (no Range) — show Cancel not Pause. */
+    val supportsResume: Boolean = true
 )
 
 data class MatrixRow(

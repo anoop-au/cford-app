@@ -23,6 +23,8 @@ object AiServiceContract {
     const val KEY_MODEL_PATH = "model_path"
     const val KEY_BACKEND = "backend"
     const val KEY_PROMPT = "prompt"
+    /** Absolute path to a cached image file for multimodal prompts (FastVLM). */
+    const val KEY_IMAGE_PATH = "image_path"
     const val KEY_STRESS_TURNS = "stress_turns"
     const val KEY_STRESS_KEEP_KV = "stress_keep_kv"
     const val KEY_STRESS_FINAL = "stress_final"
