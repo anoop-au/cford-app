@@ -17,6 +17,7 @@ import androidx.core.app.NotificationCompat
 import com.example.litertsm8850.R
 import com.example.litertsm8850.ipc.AiServiceContract
 import com.example.litertsm8850.ipc.IpcKeys
+import com.example.litertsm8850.litert.EngineKind
 import com.example.litertsm8850.litert.EngineLifecycleController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -73,9 +74,10 @@ class LiteRtInferenceService : Service() {
                 IpcKeys.MSG_LOAD_MODEL -> {
                     val path = msg.data.getString(IpcKeys.KEY_MODEL_PATH) ?: return
                     val backend = msg.data.getString(IpcKeys.KEY_BACKEND)
+                    val engine = msg.data.getString(IpcKeys.KEY_ENGINE) ?: EngineKind.LITERT
                     val maxTok = msg.data.getInt(IpcKeys.KEY_MAX_TOKENS, EngineLifecycleController.DEFAULT_MAX_TOKENS)
                     serviceScope.launch {
-                        engineController.loadModel(path, backend, ::broadcastStatus, maxTok)
+                        engineController.loadModel(path, backend, ::broadcastStatus, maxTok, engine)
                     }
                 }
                 IpcKeys.MSG_RESET_KV -> {
@@ -96,6 +98,20 @@ class LiteRtInferenceService : Service() {
                     val keepKv = msg.data.getBoolean(IpcKeys.KEY_STRESS_KEEP_KV, true)
                     serviceScope.launch {
                         engineController.runStressTest(turns, prompt, keepKv, ::broadcastStatus)
+                    }
+                }
+                IpcKeys.MSG_RUN_HW_PROBE -> {
+                    serviceScope.launch {
+                        engineController.runHwProbe(::broadcastStatus)
+                    }
+                }
+                IpcKeys.MSG_RUN_KERNEL_BENCH -> {
+                    val rows = msg.data.getInt(IpcKeys.KEY_KERNEL_ROWS, 128)
+                    val cols = msg.data.getInt(IpcKeys.KEY_KERNEL_COLS, 1024)
+                    val reps = msg.data.getInt(IpcKeys.KEY_KERNEL_REPS, 100)
+                    val warmup = msg.data.getInt(IpcKeys.KEY_KERNEL_WARMUP, 10)
+                    serviceScope.launch {
+                        engineController.runKernelBench(rows, cols, reps, warmup, ::broadcastStatus)
                     }
                 }
                 IpcKeys.MSG_STOP_AND_PURGE -> {
@@ -200,6 +216,7 @@ class LiteRtInferenceService : Service() {
             broadcastStatus(Bundle().apply {
                 putString(IpcKeys.KEY_STATUS, "Unloaded")
                 putString(IpcKeys.KEY_BACKEND_RESOLVED, "none")
+                putString(IpcKeys.KEY_ENGINE, EngineKind.LITERT)
                 putInt(IpcKeys.KEY_KV_TOKENS, 0)
                 putInt(IpcKeys.KEY_MAX_TOKENS, EngineLifecycleController.DEFAULT_MAX_TOKENS)
             })

@@ -606,7 +606,7 @@ private fun ChatComposer(vm: LiteRtViewModel) {
                 fontSize = 10.sp
             )
             Text(
-                "SM8850 · ${vm.selectedBackend.wire} · max ${vm.settingsMaxTokens}",
+                "SM8850 · ${vm.selectedEngine.wire} · ${vm.selectedBackend.wire} · max ${vm.settingsMaxTokens}",
                 color = Lr.Faint,
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace
@@ -639,6 +639,10 @@ private fun BenchPane(vm: LiteRtViewModel) {
                 ctx.startActivity(Intent.createChooser(send, "Export bench CSV"))
             }
         }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Pill("M1 HW probe", filled = true) { vm.runHwProbe() }
+            Pill("M2 kernel", outlined = true) { vm.runKernelBench() }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Metric("VmRSS", "${vm.rssMb} MB", "peak ${vm.peakRssMb}", Icons.Default.Memory, Modifier.weight(1f))
             Metric("Native Heap", "${vm.nativeHeapMb} MB", "peak ${vm.peakNativeMb}", Icons.Default.Storage, Modifier.weight(1f))
@@ -662,7 +666,7 @@ private fun BenchPane(vm: LiteRtViewModel) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Metric(
                 "Thermal",
-                thermalLabel(vm.thermalStatus),
+                thermalLabel(vm.thermalStatus) + if (vm.throttled) " ⚠" else "",
                 if (vm.batteryTempC >= 0) String.format(Locale.US, "%.1f°C batt", vm.batteryTempC) else "PowerManager",
                 Icons.Default.Speed,
                 Modifier.weight(1f)
@@ -672,6 +676,22 @@ private fun BenchPane(vm: LiteRtViewModel) {
                 String.format(Locale.US, "%.1f", vm.tokPerSec),
                 "tok/s (1st→last)",
                 Icons.Default.Bolt,
+                Modifier.weight(1f)
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Metric(
+                "Prefill",
+                String.format(Locale.US, "%.1f", vm.prefillTokPerSec),
+                "tok/s (prompt/ttft)",
+                Icons.Default.Timer,
+                Modifier.weight(1f)
+            )
+            Metric(
+                "Tokens",
+                "${vm.promptTokens}/${vm.generatedTokens}",
+                "prompt / generated",
+                Icons.Default.Memory,
                 Modifier.weight(1f)
             )
         }
@@ -1049,6 +1069,23 @@ private fun SettingsSheet(vm: LiteRtViewModel) {
                             .clip(RoundedCornerShape(999.dp))
                             .background(if (sel) Lr.Teal else Color(0xFF1E2D3B))
                             .clickable { vm.settingsMaxTokens = n }
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                    )
+                }
+            }
+            Text("Inference engine", color = Lr.Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 16.dp))
+            Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                UiEngine.entries.forEach { eng ->
+                    val sel = vm.selectedEngine == eng
+                    Text(
+                        eng.label,
+                        color = if (sel) Lr.TealDark else Lr.Text,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (sel) Lr.Teal else Color(0xFF1E2D3B))
+                            .clickable { vm.selectedEngine = eng }
                             .padding(horizontal = 14.dp, vertical = 8.dp)
                     )
                 }

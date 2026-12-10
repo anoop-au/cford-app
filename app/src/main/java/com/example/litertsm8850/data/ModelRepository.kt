@@ -67,8 +67,31 @@ class ModelRepository(private val contentResolver: ContentResolver, filesDir: Fi
 
     fun resolveModelPath(fileName: String) = File(modelsDir, fileName)
 
+    /**
+     * Installed weight/context files for dual-engine bench:
+     * LiteRT-LM (`.litertlm`), GGUF/bin for Jackfruit C, optional QNN context bins.
+     */
     fun installedModels(): List<File> =
-        modelsDir.listFiles { f -> f.isFile && f.name.endsWith(".litertlm") }?.sortedBy { it.name } ?: emptyList()
+        modelsDir.listFiles { f ->
+            f.isFile && !f.name.endsWith(".part") && isModelFileName(f.name)
+        }?.sortedBy { it.name } ?: emptyList()
+
+    companion object {
+        private val MODEL_SUFFIXES = listOf(
+            ".litertlm",
+            ".gguf",
+            ".bin",
+            ".ctx",
+            ".serialized.bin",
+            ".raw"
+        )
+
+        fun isModelFileName(name: String): Boolean {
+            val lower = name.lowercase()
+            if (lower.endsWith(".part")) return false
+            return MODEL_SUFFIXES.any { lower.endsWith(it) }
+        }
+    }
 
     fun availableBytes(): Long = StatFs(modelsDir.absolutePath).availableBytes
 

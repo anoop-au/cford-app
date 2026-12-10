@@ -25,6 +25,11 @@ object Lr {
 
 enum class AppTab(val label: String) { Chat("Chat"), Bench("Bench"), Models("Models") }
 enum class UiBackend(val wire: String) { AUTO("AUTO"), GPU("GPU"), CPU("CPU"), NPU("NPU") }
+/** Dual-engine selector — wire values match EngineKind / KEY_ENGINE. */
+enum class UiEngine(val wire: String, val label: String) {
+    LITERT("LITERT", "LiteRT-LM"),
+    JACKFRUIT_C("JACKFRUIT_C", "Jackfruit C")
+}
 enum class MsgRole { User, Assistant }
 data class ChatMsg(val id: Long, val role: MsgRole, val text: String, val meta: String? = null)
 data class BenchHistory(

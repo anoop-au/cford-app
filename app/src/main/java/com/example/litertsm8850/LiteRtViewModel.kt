@@ -51,12 +51,17 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
     var activeModelName by mutableStateOf("No model")
     var activeModelPath by mutableStateOf("")
     var selectedBackend by mutableStateOf(UiBackend.AUTO)
+    var selectedEngine by mutableStateOf(UiEngine.LITERT)
     var resolvedBackend by mutableStateOf("-")
+    var resolvedEngine by mutableStateOf(UiEngine.LITERT.wire)
     var kvTokens by mutableIntStateOf(0)
     var maxTokens by mutableIntStateOf(2048)
     var coldLoadMs by mutableLongStateOf(-1L)
     var ttftMs by mutableLongStateOf(-1L)
     var tokPerSec by mutableFloatStateOf(0f)
+    var prefillTokPerSec by mutableFloatStateOf(0f)
+    var promptTokens by mutableIntStateOf(0)
+    var generatedTokens by mutableIntStateOf(0)
     var decodeMs by mutableLongStateOf(-1L)
     var rssMb by mutableLongStateOf(0L)
     var nativeHeapMb by mutableLongStateOf(0L)
@@ -64,6 +69,11 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
     var peakNativeMb by mutableLongStateOf(0L)
     var thermalStatus by mutableIntStateOf(0)
     var batteryTempC by mutableFloatStateOf(-1f)
+    var batteryTempBeforeC by mutableFloatStateOf(-1f)
+    var batteryTempAfterC by mutableFloatStateOf(-1f)
+    var throttled by mutableStateOf(false)
+    var lastProbeJson by mutableStateOf("")
+    val probeLog = mutableStateListOf<String>()
     var sending by mutableStateOf(false)
     var stressActive by mutableStateOf(false)
     var stressTurn by mutableIntStateOf(0)
@@ -189,13 +199,32 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
         }
         activeModelPath = path
         activeModelName = File(path).nameWithoutExtension.ifBlank { File(path).name }
-        notice = "Loading $activeModelName…"
+        notice = "Loading $activeModelName via ${selectedEngine.label}…"
         sendIpc(
             IpcKeys.MSG_LOAD_MODEL,
             Bundle().apply {
                 putString(IpcKeys.KEY_MODEL_PATH, path)
                 putString(IpcKeys.KEY_BACKEND, selectedBackend.wire)
+                putString(IpcKeys.KEY_ENGINE, selectedEngine.wire)
                 putInt(IpcKeys.KEY_MAX_TOKENS, settingsMaxTokens)
+            }
+        )
+    }
+
+    fun runHwProbe() {
+        notice = "M1 hardware probe…"
+        sendIpc(IpcKeys.MSG_RUN_HW_PROBE, Bundle.EMPTY)
+    }
+
+    fun runKernelBench(rows: Int = 128, cols: Int = 1024, reps: Int = 100, warmup: Int = 10) {
+        notice = "M2 kernel bench…"
+        sendIpc(
+            IpcKeys.MSG_RUN_KERNEL_BENCH,
+            Bundle().apply {
+                putInt(IpcKeys.KEY_KERNEL_ROWS, rows)
+                putInt(IpcKeys.KEY_KERNEL_COLS, cols)
+                putInt(IpcKeys.KEY_KERNEL_REPS, reps)
+                putInt(IpcKeys.KEY_KERNEL_WARMUP, warmup)
             }
         )
     }
@@ -410,18 +439,42 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
 
     fun exportBenchCsv(): String {
         val sb = StringBuilder()
-        sb.appendLine("run,when,speed,ttft,note")
+        sb.appendLine(
+            "run,when,engine,backend,speed,prefill_tps,decode_tps,prompt_tokens,generated_tokens," +
+                "ttft,battery_before,battery_after,throttled,note"
+        )
         history.forEach { h ->
             sb.appendLine(
-                listOf(h.run, h.whenLabel, h.speed, h.ttft, h.note)
-                    .joinToString(",") { "\"${it.replace("\"", "\"\"")}\"" }
+                listOf(
+                    h.run,
+                    h.whenLabel,
+                    resolvedEngine,
+                    resolvedBackend,
+                    h.speed,
+                    String.format(java.util.Locale.US, "%.2f", prefillTokPerSec),
+                    String.format(java.util.Locale.US, "%.2f", tokPerSec),
+                    promptTokens.toString(),
+                    generatedTokens.toString(),
+                    h.ttft,
+                    String.format(java.util.Locale.US, "%.1f", batteryTempBeforeC),
+                    String.format(java.util.Locale.US, "%.1f", batteryTempAfterC),
+                    throttled.toString(),
+                    h.note
+                ).joinToString(",") { "\"${it.replace("\"", "\"\"")}\"" }
             )
         }
         if (matrixResults.isNotEmpty()) {
             sb.appendLine()
-            sb.appendLine("backend,cold_ms,ttft_ms,decode_tps,peak_rss_mb,peak_native_mb")
+            sb.appendLine("backend,cold_ms,ttft_ms,decode_tps,peak_rss_mb,peak_native_mb,note")
             matrixResults.forEach { r ->
-                sb.appendLine("${r.backend},${r.coldMs},${r.ttftMs},${r.decodeTps},${r.peakRss},${r.peakNative}")
+                sb.appendLine("${r.backend},${r.coldMs},${r.ttftMs},${r.decodeTps},${r.peakRss},${r.peakNative},${r.note}")
+            }
+        }
+        if (probeLog.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("probe_log")
+            probeLog.forEach { line ->
+                sb.appendLine("\"${line.replace("\"", "\"\"")}\"")
             }
         }
         return sb.toString()
@@ -590,6 +643,7 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
             notice = it
         }
         d.getString(IpcKeys.KEY_BACKEND_RESOLVED)?.let { resolvedBackend = it }
+        d.getString(IpcKeys.KEY_ENGINE)?.let { resolvedEngine = it }
         if (d.containsKey(IpcKeys.KEY_KV_TOKENS)) kvTokens = d.getInt(IpcKeys.KEY_KV_TOKENS)
         if (d.containsKey(IpcKeys.KEY_MAX_TOKENS)) maxTokens = d.getInt(IpcKeys.KEY_MAX_TOKENS)
         if (d.containsKey(IpcKeys.KEY_COLD_LOAD_MS) && !d.containsKey(IpcKeys.KEY_TTFT_MS)) {
@@ -597,6 +651,34 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (d.containsKey(IpcKeys.KEY_TTFT_MS)) ttftMs = d.getLong(IpcKeys.KEY_TTFT_MS)
         if (d.containsKey(IpcKeys.KEY_DECODE_MS)) decodeMs = d.getLong(IpcKeys.KEY_DECODE_MS)
+        if (d.containsKey(IpcKeys.KEY_PREFILL_TOKS_PER_SEC)) {
+            prefillTokPerSec = d.getFloat(IpcKeys.KEY_PREFILL_TOKS_PER_SEC)
+        }
+        if (d.containsKey(IpcKeys.KEY_PROMPT_TOKENS)) promptTokens = d.getInt(IpcKeys.KEY_PROMPT_TOKENS)
+        if (d.containsKey(IpcKeys.KEY_GENERATED_TOKENS)) generatedTokens = d.getInt(IpcKeys.KEY_GENERATED_TOKENS)
+        if (d.containsKey(IpcKeys.KEY_BATTERY_TEMP_C_BEFORE)) {
+            batteryTempBeforeC = d.getFloat(IpcKeys.KEY_BATTERY_TEMP_C_BEFORE)
+        }
+        if (d.containsKey(IpcKeys.KEY_BATTERY_TEMP_C_AFTER)) {
+            batteryTempAfterC = d.getFloat(IpcKeys.KEY_BATTERY_TEMP_C_AFTER)
+        }
+        if (d.containsKey(IpcKeys.KEY_THROTTLED)) throttled = d.getBoolean(IpcKeys.KEY_THROTTLED)
+        d.getString(IpcKeys.KEY_PROBE_JSON)?.let { json ->
+            lastProbeJson = json
+            val short = if (json.length > 180) json.take(180) + "…" else json
+            probeLog.add(0, "${nowLabel()} · $short")
+            while (probeLog.size > 20) probeLog.removeAt(probeLog.lastIndex)
+            history.add(
+                0,
+                BenchHistory(
+                    run = if (json.contains("m1_hw")) "M1 HW probe" else "M2 kernel bench",
+                    whenLabel = nowLabel(),
+                    speed = "—",
+                    ttft = "—",
+                    note = short
+                )
+            )
+        }
         if (d.containsKey(IpcKeys.KEY_STRESS_TURN)) stressTurn = d.getInt(IpcKeys.KEY_STRESS_TURN)
         if (d.containsKey(IpcKeys.KEY_STRESS_TOTAL)) {
             stressTotal = d.getInt(IpcKeys.KEY_STRESS_TOTAL)
@@ -619,6 +701,7 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun onTelemetry(d: Bundle) {
         d.getString(IpcKeys.KEY_BACKEND_RESOLVED)?.let { resolvedBackend = it }
+        d.getString(IpcKeys.KEY_ENGINE)?.let { resolvedEngine = it }
         if (d.containsKey(IpcKeys.KEY_KV_TOKENS)) kvTokens = d.getInt(IpcKeys.KEY_KV_TOKENS)
         if (d.containsKey(IpcKeys.KEY_MAX_TOKENS)) maxTokens = d.getInt(IpcKeys.KEY_MAX_TOKENS)
         if (d.containsKey(IpcKeys.KEY_COLD_LOAD_MS) && d.getLong(IpcKeys.KEY_COLD_LOAD_MS) >= 0) {
@@ -631,12 +714,25 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
             val tps = d.getFloat(IpcKeys.KEY_DECODE_TOKS_PER_SEC)
             if (tps > 0f) tokPerSec = tps
         }
+        if (d.containsKey(IpcKeys.KEY_PREFILL_TOKS_PER_SEC)) {
+            val p = d.getFloat(IpcKeys.KEY_PREFILL_TOKS_PER_SEC)
+            if (p > 0f) prefillTokPerSec = p
+        }
+        if (d.containsKey(IpcKeys.KEY_PROMPT_TOKENS)) promptTokens = d.getInt(IpcKeys.KEY_PROMPT_TOKENS)
+        if (d.containsKey(IpcKeys.KEY_GENERATED_TOKENS)) generatedTokens = d.getInt(IpcKeys.KEY_GENERATED_TOKENS)
         if (d.containsKey(IpcKeys.KEY_VM_RSS_MB)) rssMb = d.getLong(IpcKeys.KEY_VM_RSS_MB)
         if (d.containsKey(IpcKeys.KEY_NATIVE_HEAP_MB)) nativeHeapMb = d.getLong(IpcKeys.KEY_NATIVE_HEAP_MB)
         if (d.containsKey(IpcKeys.KEY_PEAK_VM_RSS_MB)) peakRssMb = d.getLong(IpcKeys.KEY_PEAK_VM_RSS_MB)
         if (d.containsKey(IpcKeys.KEY_PEAK_NATIVE_HEAP_MB)) peakNativeMb = d.getLong(IpcKeys.KEY_PEAK_NATIVE_HEAP_MB)
         if (d.containsKey(IpcKeys.KEY_THERMAL_STATUS)) thermalStatus = d.getInt(IpcKeys.KEY_THERMAL_STATUS)
         if (d.containsKey(IpcKeys.KEY_BATTERY_TEMP_C)) batteryTempC = d.getFloat(IpcKeys.KEY_BATTERY_TEMP_C)
+        if (d.containsKey(IpcKeys.KEY_BATTERY_TEMP_C_BEFORE)) {
+            batteryTempBeforeC = d.getFloat(IpcKeys.KEY_BATTERY_TEMP_C_BEFORE)
+        }
+        if (d.containsKey(IpcKeys.KEY_BATTERY_TEMP_C_AFTER)) {
+            batteryTempAfterC = d.getFloat(IpcKeys.KEY_BATTERY_TEMP_C_AFTER)
+        }
+        if (d.containsKey(IpcKeys.KEY_THROTTLED)) throttled = d.getBoolean(IpcKeys.KEY_THROTTLED)
     }
 
     private fun enqueueStreamChunk(chunk: String) {
@@ -690,6 +786,18 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
             d.getInt(IpcKeys.KEY_DECODE_CHUNKS)
         } else streamChunkCount
         val ttft = if (d.containsKey(IpcKeys.KEY_TTFT_MS)) d.getLong(IpcKeys.KEY_TTFT_MS) else ttftMs
+        if (d.containsKey(IpcKeys.KEY_PREFILL_TOKS_PER_SEC)) {
+            prefillTokPerSec = d.getFloat(IpcKeys.KEY_PREFILL_TOKS_PER_SEC)
+        }
+        if (d.containsKey(IpcKeys.KEY_PROMPT_TOKENS)) promptTokens = d.getInt(IpcKeys.KEY_PROMPT_TOKENS)
+        if (d.containsKey(IpcKeys.KEY_GENERATED_TOKENS)) generatedTokens = d.getInt(IpcKeys.KEY_GENERATED_TOKENS)
+        if (d.containsKey(IpcKeys.KEY_BATTERY_TEMP_C_BEFORE)) {
+            batteryTempBeforeC = d.getFloat(IpcKeys.KEY_BATTERY_TEMP_C_BEFORE)
+        }
+        if (d.containsKey(IpcKeys.KEY_BATTERY_TEMP_C_AFTER)) {
+            batteryTempAfterC = d.getFloat(IpcKeys.KEY_BATTERY_TEMP_C_AFTER)
+        }
+        if (d.containsKey(IpcKeys.KEY_THROTTLED)) throttled = d.getBoolean(IpcKeys.KEY_THROTTLED)
         val tps = if (d.containsKey(IpcKeys.KEY_DECODE_TOKS_PER_SEC)) {
             d.getFloat(IpcKeys.KEY_DECODE_TOKS_PER_SEC)
         } else {
@@ -704,9 +812,16 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
         if (d.containsKey(IpcKeys.KEY_DECODE_MS)) decodeMs = d.getLong(IpcKeys.KEY_DECODE_MS)
         val meta = buildString {
             append(String.format(Locale.US, "%.1f tok/s", tps))
+            if (prefillTokPerSec > 0f) {
+                append(String.format(Locale.US, " • prefill %.1f", prefillTokPerSec))
+            }
             if (ttft >= 0) append(" • TTFT ${ttft}ms")
             append(" • $chunks chunks")
+            if (promptTokens > 0 || generatedTokens > 0) {
+                append(" • p$promptTokens/g$generatedTokens")
+            }
             if (turn > 0 && total > 0) append(" • stress $turn/$total")
+            if (throttled) append(" • THROTTLED")
         }
         if (id != null) {
             val idx = messages.indexOfLast { it.id == id }
@@ -723,7 +838,7 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
                 whenLabel = nowLabel(),
                 speed = String.format(Locale.US, "%.1f tok/s", tps),
                 ttft = if (ttft >= 0) "$ttft ms" else "—",
-                note = "${resolvedBackend} · ${selectedBackend.wire}"
+                note = "$resolvedEngine · $resolvedBackend · ${selectedBackend.wire}"
             )
         )
         while (history.size > 40) history.removeAt(history.lastIndex)

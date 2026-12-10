@@ -16,16 +16,27 @@ class ModelRepositoryTest {
     private fun repo(): ModelRepository = ModelRepository(StubContentResolver(), tmp.root)
 
     @Test
-    fun installedModels_listsOnlyLitertlm() {
+    fun installedModels_listsLitertlmGgufAndBin() {
         val r = repo()
         File(tmp.root, "models").mkdirs()
         File(tmp.root, "models/a.litertlm").writeText("x")
         File(tmp.root, "models/b.bin").writeText("y")
-        File(tmp.root, "models/c.litertlm").writeText("z")
+        File(tmp.root, "models/c.gguf").writeText("z")
+        File(tmp.root, "models/skip.txt").writeText("nope")
         // .part must never appear as an installed model
         File(tmp.root, "models/d.litertlm.part").writeText("partial")
         val names = r.installedModels().map { it.name }
-        assertThat(names).containsExactly("a.litertlm", "c.litertlm").inOrder()
+        assertThat(names).containsExactly("a.litertlm", "b.bin", "c.gguf").inOrder()
+    }
+
+    @Test
+    fun isModelFileName_recognizesFormats() {
+        assertThat(ModelRepository.isModelFileName("m.litertlm")).isTrue()
+        assertThat(ModelRepository.isModelFileName("m.gguf")).isTrue()
+        assertThat(ModelRepository.isModelFileName("m.bin")).isTrue()
+        assertThat(ModelRepository.isModelFileName("m.ctx")).isTrue()
+        assertThat(ModelRepository.isModelFileName("m.litertlm.part")).isFalse()
+        assertThat(ModelRepository.isModelFileName("notes.txt")).isFalse()
     }
 
     @Test
