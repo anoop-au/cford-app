@@ -37,6 +37,15 @@ data class BenchHistory(
     val whenLabel: String,
     val speed: String,
     val ttft: String,
-    val note: String
+    val note: String,
+    val engine: String = "",
+    val backend: String = "",
+    val prefillTps: Float = 0f,
+    val decodeTps: Float = 0f,
+    val promptTokens: Int = 0,
+    val generatedTokens: Int = 0,
+    val batteryBeforeC: Float = -1f,
+    val batteryAfterC: Float = -1f,
+    val throttled: Boolean = false
 )
 enum class ModelMode { Loaded, Downloading, Ready, Needs }

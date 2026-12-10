@@ -94,6 +94,8 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
     val modelCards = mutableStateListOf<ModelCardState>()
     val matrixResults = mutableStateListOf<MatrixRow>()
     val purgeLoopLog = mutableStateListOf<String>()
+    @Volatile private var matrixActive = false
+    @Volatile private var purgeLoopActive = false
 
     private val downloadJobs = mutableMapOf<String, Job>()
     /** Per-file HTTP Range support; defaults true until headers arrive. */
@@ -448,17 +450,25 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
                 listOf(
                     h.run,
                     h.whenLabel,
-                    resolvedEngine,
-                    resolvedBackend,
+                    h.engine.ifBlank { "—" },
+                    h.backend.ifBlank { "—" },
                     h.speed,
-                    String.format(java.util.Locale.US, "%.2f", prefillTokPerSec),
-                    String.format(java.util.Locale.US, "%.2f", tokPerSec),
-                    promptTokens.toString(),
-                    generatedTokens.toString(),
+                    String.format(java.util.Locale.US, "%.2f", h.prefillTps),
+                    String.format(java.util.Locale.US, "%.2f", h.decodeTps),
+                    h.promptTokens.toString(),
+                    h.generatedTokens.toString(),
                     h.ttft,
-                    String.format(java.util.Locale.US, "%.1f", batteryTempBeforeC),
-                    String.format(java.util.Locale.US, "%.1f", batteryTempAfterC),
-                    throttled.toString(),
+                    if (h.batteryBeforeC >= 0f) {
+                        String.format(java.util.Locale.US, "%.1f", h.batteryBeforeC)
+                    } else {
+                        "—"
+                    },
+                    if (h.batteryAfterC >= 0f) {
+                        String.format(java.util.Locale.US, "%.1f", h.batteryAfterC)
+                    } else {
+                        "—"
+                    },
+                    h.throttled.toString(),
                     h.note
                 ).joinToString(",") { "\"${it.replace("\"", "\"\"")}\"" }
             )
@@ -480,7 +490,7 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
         return sb.toString()
     }
 
-    /** One-tap NPU→GPU→CPU matrix on the active model. */
+    /** One-tap NPU→GPU→CPU matrix on the active model (LiteRT only). */
     fun runBackendMatrix() {
         if (activeModelPath.isBlank()) {
             notice = "Load or select a model first."
@@ -490,16 +500,29 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
             notice = "Wait for current generation to finish."
             return
         }
+        if (selectedEngine != UiEngine.LITERT) {
+            notice = "Backend matrix requires LiteRT-LM — switch engine in Settings."
+            return
+        }
         viewModelScope.launch {
             matrixResults.clear()
+            matrixActive = true
             notice = "Backend matrix starting…"
             val path = activeModelPath
+            val savedEngine = selectedEngine
+            selectedEngine = UiEngine.LITERT
             val order = listOf(UiBackend.NPU, UiBackend.GPU, UiBackend.CPU)
+            try {
             for (be in order) {
                 if (!isActive) break
                 selectedBackend = be
-                // Same unbind path as stopAndPurge — avoids BIND_AUTO_CREATE race
-                // and clears stale modelLoaded before waitForStatus.
+                // Clear stale metrics so a failed run cannot inherit prior tok/s.
+                ttftMs = -1L
+                tokPerSec = 0f
+                prefillTokPerSec = 0f
+                promptTokens = 0
+                generatedTokens = 0
+                decodeMs = -1L
                 val rebound = purgeAndAwaitRebind(timeoutMs = 12_000)
                 if (!rebound) {
                     matrixResults.add(MatrixRow(be.wire, -1, -1, 0f, 0, 0, "rebind failed"))
@@ -522,27 +545,28 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
                     Bundle().apply { putString(IpcKeys.KEY_PROMPT, "Matrix probe: reply with one short sentence.") }
                 )
                 val finished = waitForStatus({ !sending }, timeoutMs = 120_000) {}
+                val rowTps = tokPerSec
+                val rowTtft = ttftMs
                 matrixResults.add(
                     MatrixRow(
                         backend = be.wire,
                         coldMs = cold,
-                        ttftMs = ttftMs,
-                        decodeTps = tokPerSec,
+                        ttftMs = rowTtft,
+                        decodeTps = rowTps,
                         peakRss = peakRssMb,
                         peakNative = peakNativeMb,
-                        note = if (finished) "ok" else "timeout"
+                        note = when {
+                            !finished -> "timeout"
+                            rowTps <= 0f && rowTtft < 0 -> "no metrics"
+                            else -> "ok"
+                        }
                     )
                 )
-                history.add(
-                    0,
-                    BenchHistory(
-                        run = "Matrix · ${be.wire}",
-                        whenLabel = nowLabel(),
-                        speed = String.format(Locale.US, "%.1f tok/s", tokPerSec),
-                        ttft = if (ttftMs >= 0) "$ttftMs ms" else "—",
-                        note = be.wire
-                    )
-                )
+                // History row is written once by finishStream while matrixActive.
+            }
+            } finally {
+                matrixActive = false
+                selectedEngine = savedEngine
             }
             notice = "Backend matrix complete (${matrixResults.size} runs)."
             tab = AppTab.Bench
@@ -561,7 +585,9 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             purgeLoopLog.clear()
+            purgeLoopActive = true
             val path = activeModelPath
+            try {
             repeat(cycles) { i ->
                 notice = "Purge loop ${i + 1}/$cycles — load"
                 if (!boundState) {
@@ -597,9 +623,14 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
                         whenLabel = nowLabel(),
                         speed = "—",
                         ttft = "—",
-                        note = line
+                        note = line,
+                        engine = resolvedEngine.ifBlank { selectedEngine.wire },
+                        backend = resolvedBackend
                     )
                 )
+            }
+            } finally {
+                purgeLoopActive = false
             }
             notice = "Purge loop done — see Bench history."
             tab = AppTab.Bench
@@ -668,14 +699,30 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
             val short = if (json.length > 180) json.take(180) + "…" else json
             probeLog.add(0, "${nowLabel()} · $short")
             while (probeLog.size > 20) probeLog.removeAt(probeLog.lastIndex)
+            val isM1 = json.contains("\"m1_hw\"") || json.contains("m1_hw")
+            val eng = d.getString(IpcKeys.KEY_ENGINE)
+                ?: resolvedEngine.ifBlank { UiEngine.JACKFRUIT_C.wire }
             history.add(
                 0,
                 BenchHistory(
-                    run = if (json.contains("m1_hw")) "M1 HW probe" else "M2 kernel bench",
+                    run = if (isM1) "M1 HW probe" else "M2 kernel bench",
                     whenLabel = nowLabel(),
                     speed = "—",
                     ttft = "—",
-                    note = short
+                    note = short,
+                    engine = eng,
+                    backend = if (isM1) "hw_probe" else "int8_gemv",
+                    batteryBeforeC = if (d.containsKey(IpcKeys.KEY_BATTERY_TEMP_C_BEFORE)) {
+                        d.getFloat(IpcKeys.KEY_BATTERY_TEMP_C_BEFORE)
+                    } else {
+                        -1f
+                    },
+                    batteryAfterC = if (d.containsKey(IpcKeys.KEY_BATTERY_TEMP_C_AFTER)) {
+                        d.getFloat(IpcKeys.KEY_BATTERY_TEMP_C_AFTER)
+                    } else {
+                        -1f
+                    },
+                    throttled = d.getBoolean(IpcKeys.KEY_THROTTLED, false)
                 )
             )
         }
@@ -772,6 +819,8 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
         val isStressFinal = d.getBoolean(IpcKeys.KEY_STRESS_FINAL, !stressActive)
         val turn = d.getInt(IpcKeys.KEY_STRESS_TURN, -1)
         val total = d.getInt(IpcKeys.KEY_STRESS_TOTAL, -1)
+        val finalKind = d.getString(IpcKeys.KEY_STREAM_FINAL).orEmpty()
+        val ok = finalKind == "done"
         // Keep sending=true across intermediate stress turns
         if (stressActive && total > 0 && turn in 1 until total && !isStressFinal) {
             // intermediate turn finished — stay in sending state
@@ -782,22 +831,81 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
 
         val id = streamingAssistantId
         streamingAssistantId = null
+        val eng = d.getString(IpcKeys.KEY_ENGINE)
+            ?: resolvedEngine.ifBlank { selectedEngine.wire }
+        val be = d.getString(IpcKeys.KEY_BACKEND_RESOLVED)
+            ?: resolvedBackend.ifBlank { selectedBackend.wire }
+
+        if (!ok) {
+            // Failed / cancelled Jackfruit or LiteRT run — never inherit prior TTFT/tok/s.
+            val err = d.getString(IpcKeys.KEY_ERROR)?.takeIf { it.isNotBlank() } ?: finalKind
+            if (id != null) {
+                val idx = messages.indexOfLast { it.id == id }
+                if (idx >= 0) {
+                    messages[idx] = messages[idx].copy(meta = "failed · $eng · $err")
+                }
+            }
+            // Purge loop writes its own summary row; skip the failed prompt duplicate.
+            if (!purgeLoopActive) {
+                val runLabel = when {
+                    matrixActive -> "Matrix · ${selectedBackend.wire}"
+                    turn > 0 -> "$activeModelName · stress $turn/$total"
+                    else -> "$activeModelName · prompt"
+                }
+                history.add(
+                    0,
+                    BenchHistory(
+                        run = runLabel,
+                        whenLabel = nowLabel(),
+                        speed = "0.0 tok/s",
+                        ttft = "—",
+                        note = "$eng · $be · $finalKind · $err",
+                        engine = eng,
+                        backend = be
+                    )
+                )
+                while (history.size > 40) history.removeAt(history.lastIndex)
+            }
+            return
+        }
+
         val chunks = if (d.containsKey(IpcKeys.KEY_DECODE_CHUNKS)) {
             d.getInt(IpcKeys.KEY_DECODE_CHUNKS)
         } else streamChunkCount
-        val ttft = if (d.containsKey(IpcKeys.KEY_TTFT_MS)) d.getLong(IpcKeys.KEY_TTFT_MS) else ttftMs
-        if (d.containsKey(IpcKeys.KEY_PREFILL_TOKS_PER_SEC)) {
-            prefillTokPerSec = d.getFloat(IpcKeys.KEY_PREFILL_TOKS_PER_SEC)
+        val ttft = if (d.containsKey(IpcKeys.KEY_TTFT_MS)) d.getLong(IpcKeys.KEY_TTFT_MS) else -1L
+        val rowPrefill = if (d.containsKey(IpcKeys.KEY_PREFILL_TOKS_PER_SEC)) {
+            d.getFloat(IpcKeys.KEY_PREFILL_TOKS_PER_SEC)
+        } else {
+            0f
         }
-        if (d.containsKey(IpcKeys.KEY_PROMPT_TOKENS)) promptTokens = d.getInt(IpcKeys.KEY_PROMPT_TOKENS)
-        if (d.containsKey(IpcKeys.KEY_GENERATED_TOKENS)) generatedTokens = d.getInt(IpcKeys.KEY_GENERATED_TOKENS)
-        if (d.containsKey(IpcKeys.KEY_BATTERY_TEMP_C_BEFORE)) {
-            batteryTempBeforeC = d.getFloat(IpcKeys.KEY_BATTERY_TEMP_C_BEFORE)
+        val rowPromptTok = if (d.containsKey(IpcKeys.KEY_PROMPT_TOKENS)) {
+            d.getInt(IpcKeys.KEY_PROMPT_TOKENS)
+        } else {
+            0
         }
-        if (d.containsKey(IpcKeys.KEY_BATTERY_TEMP_C_AFTER)) {
-            batteryTempAfterC = d.getFloat(IpcKeys.KEY_BATTERY_TEMP_C_AFTER)
+        val rowGenTok = if (d.containsKey(IpcKeys.KEY_GENERATED_TOKENS)) {
+            d.getInt(IpcKeys.KEY_GENERATED_TOKENS)
+        } else {
+            0
         }
-        if (d.containsKey(IpcKeys.KEY_THROTTLED)) throttled = d.getBoolean(IpcKeys.KEY_THROTTLED)
+        val rowBattB = if (d.containsKey(IpcKeys.KEY_BATTERY_TEMP_C_BEFORE)) {
+            d.getFloat(IpcKeys.KEY_BATTERY_TEMP_C_BEFORE)
+        } else {
+            -1f
+        }
+        val rowBattA = if (d.containsKey(IpcKeys.KEY_BATTERY_TEMP_C_AFTER)) {
+            d.getFloat(IpcKeys.KEY_BATTERY_TEMP_C_AFTER)
+        } else {
+            -1f
+        }
+        val rowThrot = d.getBoolean(IpcKeys.KEY_THROTTLED, false)
+        prefillTokPerSec = rowPrefill
+        promptTokens = rowPromptTok
+        generatedTokens = rowGenTok
+        batteryTempBeforeC = rowBattB
+        batteryTempAfterC = rowBattA
+        throttled = rowThrot
+        if (ttft >= 0) ttftMs = ttft
         val tps = if (d.containsKey(IpcKeys.KEY_DECODE_TOKS_PER_SEC)) {
             d.getFloat(IpcKeys.KEY_DECODE_TOKS_PER_SEC)
         } else {
@@ -812,35 +920,48 @@ class LiteRtViewModel(app: Application) : AndroidViewModel(app) {
         if (d.containsKey(IpcKeys.KEY_DECODE_MS)) decodeMs = d.getLong(IpcKeys.KEY_DECODE_MS)
         val meta = buildString {
             append(String.format(Locale.US, "%.1f tok/s", tps))
-            if (prefillTokPerSec > 0f) {
-                append(String.format(Locale.US, " • prefill %.1f", prefillTokPerSec))
+            if (rowPrefill > 0f) {
+                append(String.format(Locale.US, " • prefill %.1f", rowPrefill))
             }
             if (ttft >= 0) append(" • TTFT ${ttft}ms")
             append(" • $chunks chunks")
-            if (promptTokens > 0 || generatedTokens > 0) {
-                append(" • p$promptTokens/g$generatedTokens")
+            if (rowPromptTok > 0 || rowGenTok > 0) {
+                append(" • p$rowPromptTok/g$rowGenTok")
             }
             if (turn > 0 && total > 0) append(" • stress $turn/$total")
-            if (throttled) append(" • THROTTLED")
+            if (rowThrot) append(" • THROTTLED")
         }
         if (id != null) {
             val idx = messages.indexOfLast { it.id == id }
             if (idx >= 0) messages[idx] = messages[idx].copy(meta = meta)
         }
-        // New assistant bubble for next stress turn
-        if (stressActive && !isStressFinal) {
-            // next turn will create a fresh bubble
-        }
         history.add(
             0,
             BenchHistory(
-                run = if (turn > 0) "$activeModelName · stress $turn/$total" else "$activeModelName · prompt",
+                run = when {
+                    matrixActive -> "Matrix · ${selectedBackend.wire}"
+                    turn > 0 -> "$activeModelName · stress $turn/$total"
+                    else -> "$activeModelName · prompt"
+                },
                 whenLabel = nowLabel(),
                 speed = String.format(Locale.US, "%.1f tok/s", tps),
                 ttft = if (ttft >= 0) "$ttft ms" else "—",
-                note = "$resolvedEngine · $resolvedBackend · ${selectedBackend.wire}"
+                note = "$eng · $be · ${selectedBackend.wire}",
+                engine = eng,
+                backend = be,
+                prefillTps = rowPrefill,
+                decodeTps = tps,
+                promptTokens = rowPromptTok,
+                generatedTokens = rowGenTok,
+                batteryBeforeC = rowBattB,
+                batteryAfterC = rowBattA,
+                throttled = rowThrot
             )
         )
+        // Purge loop adds its own summary; drop the intermediate prompt row.
+        if (purgeLoopActive && history.isNotEmpty() && history[0].run.endsWith("· prompt")) {
+            history.removeAt(0)
+        }
         while (history.size > 40) history.removeAt(history.lastIndex)
     }
 

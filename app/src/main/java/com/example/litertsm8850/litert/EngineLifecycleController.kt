@@ -604,12 +604,33 @@ class EngineLifecycleController(
     }.getOrDefault(PowerManager.THERMAL_STATUS_NONE)
 
     fun readBatteryTempC(): Float = runCatching {
-        val intent = context.registerReceiver(
-            null,
-            android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)
-        )
+        // Sticky BATTERY_CHANGED (API 33+ needs explicit export flag).
+        val filter = android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)
+        val intent = if (android.os.Build.VERSION.SDK_INT >= 33) {
+            context.registerReceiver(null, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            context.registerReceiver(null, filter)
+        }
         val tenths = intent?.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
-        if (tenths >= 0) tenths / 10f else -1f
+        if (tenths >= 0) return@runCatching tenths / 10f
+
+        // Sysfs fallbacks common on Samsung / Qualcomm devices (value in 0.1°C).
+        val paths = listOf(
+            "/sys/class/power_supply/battery/temp",
+            "/sys/class/power_supply/Battery/temp",
+            "/sys/devices/virtual/thermal/thermal_zone0/temp"
+        )
+        for (p in paths) {
+            val raw = java.io.File(p).takeIf { it.canRead() }?.readText()?.trim() ?: continue
+            val v = raw.toLongOrNull() ?: continue
+            // battery/temp is usually tenths °C; thermal_zone* often millidegrees.
+            return@runCatching when {
+                v > 1000 -> v / 1000f
+                else -> v / 10f
+            }
+        }
+        -1f
     }.getOrDefault(-1f)
 
     /** Append one JSON object line under filesDir/benchmarks/. */
